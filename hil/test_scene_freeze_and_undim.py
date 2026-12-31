@@ -219,10 +219,16 @@ def _run_start(eng, fn, bump_gen_after=False):
     # tell "after the restart" from "before it".
     sl._tm_event = lambda kind, msg, **kw: events.append((kind, msg, len(eng.restarts)))
     try:
-        eng._start(fn)
+        bumped = threading.Event()
+
+        def body():
+            bumped.wait(2.0)      # crash only once the newer scene is in, or the crash can win the race
+            fn()
+        eng._start(body if bump_gen_after else fn)
         if bump_gen_after:
             # A newer scene has claimed the stage while the old body was still unwinding.
             eng._gen += 1
+            bumped.set()
         eng._thread.join(2.0)
         time.sleep(0.15)          # let any restart thread the runner spawned actually run
     finally:

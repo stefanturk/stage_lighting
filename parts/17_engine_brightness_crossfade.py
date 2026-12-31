@@ -2431,7 +2431,7 @@ class _EngineBrightnessCrossfadeMixin:
 
         def _set_track_slot(slot, r, g, b):
             if slot not in strip_cell_slots:
-                self._set_slot(slot, r, g, b)
+                paint[slot] = (r, g, b)
                 return
             pr, pg, pb = _strip_c_ema.get(slot, (r, g, b))
             alpha = min(1.0, (dt / STRIP_BRI_TAU) * 3.0) if dt > 0 else 1.0
@@ -2439,7 +2439,7 @@ class _EngineBrightnessCrossfadeMixin:
             ng = pg + (g - pg) * alpha
             nb = pb + (b - pb) * alpha
             _strip_c_ema[slot] = (nr, ng, nb)
-            self._set_slot(slot, int(nr), int(ng), int(nb))
+            paint[slot] = (int(nr), int(ng), int(nb))
 
         # 2026-08-27: Chase's fade-in was removed outright (user request, "Chase had the same
         # problem that sparkle had. Just remove the rollout I guess"), pinning fade_dur at 0.0 so
@@ -2471,6 +2471,7 @@ class _EngineBrightnessCrossfadeMixin:
         fac_prev = {}
         prev_t = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             now_m = time.monotonic()
             dt = now_m - prev_t
             prev_t = now_m
@@ -2488,16 +2489,21 @@ class _EngineBrightnessCrossfadeMixin:
                 # overshoots past the next beat step).
                 heads = [((d[0] + d[1] * min(1.0, frac * d[2])) % L, d[1]) for d in dots[ti]]
                 keep = math.exp(-dt / FADE_S)
+                # Dot by dot, over only the cells it can light: a long strip has a dot every few
+                # cells, and asking every cell about every dot was most of this scene's cost.
+                glow, tail = [0.0] * L, min(self.TAIL_LEN, max(1, L - 1))   # (a short track's tail must not wrap)
+                for head, dirn in heads:
+                    near = (range(L) if 2 * tail + 4 >= L else
+                            [c % L for c in range(int(head) - tail - 1, int(head) + tail + 3)])
+                    for ci in near:
+                        k = (dirn * (head - ci)) % L   # cells behind this dot's head along its travel
+                        if k < tail:
+                            glow[ci] = max(glow[ci], self.TAIL_DECAY ** k)
+                        elif L > 1 and k > L - 1:      # the cell the head is about to reach
+                            glow[ci] = max(glow[ci], self._smooth(k - (L - 1)))
                 for ci, slot in enumerate(track):
                     dev = self._slots[slot][0] if slot < len(self._slots) else slot
-                    factor = 0.0
-                    for head, dirn in heads:
-                        k = (dirn * (head - ci)) % L   # cells behind this dot's head along its travel
-                        if k < min(self.TAIL_LEN, max(1, L - 1)):   # (a short track's
-                            factor = max(factor, self.TAIL_DECAY ** k)  # tail must not wrap)
-                        elif L > 1 and k > L - 1:      # the cell the head is about to reach
-                            factor = max(factor, self._smooth(k - (L - 1)))
-                    factor = max(factor, fac_prev.get(slot, 0.0) * keep)
+                    factor = max(glow[ci], fac_prev.get(slot, 0.0) * keep)
                     fac_prev[slot] = factor
                     br = fr + (hr - fr) * factor
                     bg = fg + (hg - fg) * factor
@@ -2530,20 +2536,30 @@ class _EngineBrightnessCrossfadeMixin:
                     blob["pos"] = (blob["pos"] + blob["dir"] * blob["speed"] * dt) % max(L, 1)
                 half = self.CHASE_STRIP_BLOB_LEN / 2.0 * sb["scale"]
                 edge_w = self.CHASE_STRIP_EDGE_W * sb["scale"]
-                for ci, slot in enumerate(slots_d):
-                    best = 0.0
-                    for blob in blobs:
-                        d = abs(ci - blob["pos"])
+                # How lit each segment is. Blob by blob, over only the segments it reaches: asking
+                # every segment about every blob was most of this scene's cost.
+                lit, reach = [0.0] * L, half + edge_w
+                for blob in blobs:
+                    pos = blob["pos"]
+                    near = (range(L) if 2.0 * reach + 2.0 >= L else
+                            (c % L for c in range(int(pos - reach) - 1, int(pos + reach) + 2)))
+                    for ci in near:
+                        d = abs(ci - pos)
                         d = min(d, L - d)
                         if d <= half:
-                            f = 1.0
-                        elif d <= half + edge_w:
+                            fr_ = 1.0
+                        elif d <= reach:
                             e2 = 1.0 - (d - half) / edge_w
-                            f = e2 * e2 * (3 - 2 * e2)   # smoothstep: no corner at the edge
+                            fr_ = e2 * e2 * (3 - 2 * e2)   # smoothstep: no corner at the edge
                         else:
-                            f = 0.0
-                        if f > best:
-                            best = f
+                            continue
+                        if fr_ > lit[ci]:
+                            lit[ci] = fr_
+                for ci, slot in enumerate(slots_d):
+                    best = lit[ci]
+                    if best <= 0.0 and e >= 1.0:
+                        paint[slot] = None
+                        continue
                     # Author 0..1 (gamma) against the shared full-bright color: blob core -> full,
                     # dim edge -> 5% floor via _bri_apply, and a TRUE gap (no blob) -> on=False so it
                     # goes all the way to black (bypasses the floor).
@@ -2559,8 +2575,9 @@ class _EngineBrightnessCrossfadeMixin:
                         on = False   # true gap → black
                     cr, cg, cb = self._hue_shift_rgb(int(cr), int(cg), int(cb),
                                                       slot_hue_unit.get(slot, 0.0) * hue_variance)
-                    self._set_slot(slot, cr, cg, cb, on)
+                    paint[slot] = (cr, cg, cb) if on else None
 
+            self._paint_field(paint)
             bi = self._beat_index(beat_s)
             if bi != last_beat:
                 self._beat_edge(beat_s)

@@ -682,10 +682,9 @@ class _EngineSetSceneMixin:
                         prev_t = now
                         rv, gv, bv = self._live_color_eased()
                         ripple = ocean_ripple_span(self.drift_amount)
-                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, umap, dt,
-                                                            WAVE_CHOP[speed], hue_t, ripple,
-                                                            _dark_field(dark_t)).items():
-                            self._set_slot(slot, *rgb)
+                        self._paint_field(_depth_frame_slots(rv, gv, bv, wave_t, umap, dt,
+                                                             WAVE_CHOP[speed], hue_t, ripple,
+                                                             _dark_field(dark_t)))
                         self._tls.stop.wait(self._frame_wait_dt())
                     return
 
@@ -747,13 +746,12 @@ class _EngineSetSceneMixin:
                     chop = WAVE_CHOP[speed]
                     ripple = ocean_ripple_span(self.drift_amount)
                     dark = _dark_field(dark_t)
-                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, umap, rv, gv, bv, dt, chop,
-                                                 hue_t, ripple, dark).items():
-                        self._set_slot(slot, *rgb)
+                    paint = _row_colors(front_slots, X_FRONT, wave_t, umap, rv, gv, bv, dt, chop,
+                                        hue_t, ripple, dark)
                     if back_slots is not None:
-                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, umap, rv, gv, bv, dt, chop,
-                                                     hue_t, ripple, dark).items():
-                            self._set_slot(slot, *rgb)
+                        paint.update(_row_colors(back_slots, X_BACK, wave_t, umap, rv, gv, bv, dt, chop,
+                                                 hue_t, ripple, dark))
+                    self._paint_field(paint)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "dim":
