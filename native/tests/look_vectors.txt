@@ -1,6 +1,6 @@
 # brightness and warmth vectors, from Stage Lighting (gen_look_vectors.py)
-# sha1 16_engine_set_scene.py ffdca2ac5b4c
-# sha1 17_engine_brightness_crossfade.py 405bb446ddaf
+# sha1 16_engine_set_scene.py ed227489f144
+# sha1 17_engine_brightness_crossfade.py f7d4bd9e6f35
 B 30 100 11 13 0 72 85 0
 B 1 100 98 240 243 98 240 243
 B 50 100 118 77 199 134 87 227

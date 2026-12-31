@@ -42,6 +42,7 @@ static const struct Look { uint8_t on, line, shape; Move move; Colour colour; Sy
   {0, 22, 10, FLAT,        MATCH, TOGETHER},      // 30 hollywood
   {0, 22, 10, GLIDE,       MATCH, TOGETHER},      // 31 discoball
 };
+bool big_laser_scene(int s) { return s >= 0 && s < 32 && LOOKS[s].on; }
 static const double GLIDE_S = 13.0, BREATHE_S = 6.0, SHAPES_BREATHE_S = 10.0, SPEED[4] = {1.0, 1.0, 1.5, 2.0}, BOOST = 2.0, PULSE_LIT = 0.75, SIDE_X = 0.15, VOTE_WIN = 0.45, HOLD_S = 0.6, EVERY_S = 0.2, NEAR = 0.6;
 static const double HUE[6] = {0.0, 1 / 6.0, 1 / 3.0, 0.5, 2 / 3.0, 5 / 6.0};
 static const uint8_t COL[7] = {22, 38, 86, 54, 118, 70, 102};      // multi, red, yellow, green, cyan, blue, magenta

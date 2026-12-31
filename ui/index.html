@@ -1383,6 +1383,12 @@
     /* ~10% shorter (2026-10-18, "It almost entirely fits. Just need to make it vertically
        slightly shorter ... and then it can just be a static page that cant be dragged"). */
     .favorites-grid > .section-label { height: 16px; }
+    .fav-preset-row { margin: -8px 0 -12px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px 12px; font-size: 13px; color: #bbb; }
+    .fav-preset-row select { min-height: 44px; min-width: 150px; background: #111; color: #fff; border: 1px solid #444;
+                             border-radius: 8px; padding: 0 10px; font-size: 15px; }
+    .fav-preset-row button { min-height: 44px; min-width: 44px; background: #2e2a1a; color: #e0c866; border: 1px solid #8a7a3a; border-radius: 8px;
+                             padding: 0 14px; margin-left: 6px; font-size: 13px; }
+    #fav-suggest.hidden { display: none; }
     /* Favorites' "all scenes" speed row (2026-10-18): one tap sets every scene's speed. Its
        buttons are .spd-all, not .spd, because updateSpeedBtns repaints every .spd by index. */
     .speed-all-row { display: flex; align-items: center; justify-content: center; gap: 6px;
@@ -3451,6 +3457,11 @@
       <div class="panel-body">
       <h3>Scenes</h3>
       <p class="device-filter-hint">What shows on the board, up to 4 a row. Every row keeps at least one. The Dark, Standard and Crazy ones you pick are also what Auto Scene chooses from; Hold scenes are only ever yours. Hold one down to see it.</p>
+      <div class="fav-preset-row">
+        <label for="fav-preset">Preset</label>
+        <select id="fav-preset" onchange="pickPreset(this.value)" title="Four scenes a row that suit your lights. You can still change any of them after."></select>
+        <span id="fav-suggest" class="hidden">Your lights suit <b></b> <button onclick="pickPreset(this.dataset.id)">Use it</button></span>
+      </div>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
@@ -7004,6 +7015,49 @@ var qrcode = function() {
     grid.querySelectorAll('.sb').forEach(el => {
       el.classList.toggle('active', favoriteScenes.has(el.dataset.fav));
     });
+    _paintPreset();
+  }
+
+  // Presets: scenes that suit a kind of light, four a row (the server's list, GET /favorites). The dropdown shows
+  // the one the board matches, or Custom once a scene was changed. When the lights changed since the scenes were
+  // chosen, the fitting preset is offered next to it; nothing switches by itself.
+  let _presets = null;
+  async function loadPresets() {
+    try { _presets = await fetch('/favorites').then(r => r.json()); } catch (e) { return; }
+    _paintPreset();
+  }
+  function _paintPreset() {
+    const sel = document.getElementById('fav-preset'), list = (_presets && _presets.presets) || [];
+    if (!sel || !list.length || document.activeElement === sel) return;
+    const now = list.find(p => p.scenes.length === favoriteScenes.size && p.scenes.every(s => favoriteScenes.has(s)));
+    const sig = list.map(p => p.id).join() + (now ? '' : '*');
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = (now ? '' : '<option value="" disabled>Custom</option>') + list.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+    }
+    sel.value = now ? now.id : '';
+    const s = list.find(p => p.id === _presets.suggest), box = document.getElementById('fav-suggest');
+    box.classList.toggle('hidden', !s || s === now);
+    if (s) { box.querySelector('b').textContent = s.name; box.querySelector('button').dataset.id = s.id; }
+  }
+  async function _sendFavorites(scenes) {
+    const data = await fetch('/favorites', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                             body: JSON.stringify({ scenes }) }).then(r => r.json());
+    if (data.favorite_scenes) {
+      favoriteScenes = new Set(data.favorite_scenes);
+      _favoritesKnown = true;
+      _applySceneVisibility();
+    }
+    if (data.ok && _presets) _presets.suggest = null;      // chosen for these lights now
+    _updateFavoritesRings();
+  }
+  async function pickPreset(id) {
+    const p = _presets && _presets.presets.find(q => q.id === id);
+    document.getElementById('fav-preset').blur();
+    if (!p) return;
+    const before = [...favoriteScenes];
+    try { await _sendFavorites(p.scenes); } catch (e) { return; }
+    adminPush(() => _sendFavorites(before).catch(() => {}));
   }
 
   // Admin is a mode of the main page, not an overlay: the live stage stays where it is and the
@@ -7114,6 +7168,7 @@ var qrcode = function() {
     // The rings are repainted on every /state that carries favorite_scenes, but that is gated on
     // this flag now, so the window has to catch up once on the way in.
     _updateFavoritesRings();
+    loadPresets();
     updateSpeedAllBtns();
   }
 
@@ -7134,6 +7189,7 @@ var qrcode = function() {
       if (data.favorite_scenes) {
         favoriteScenes = new Set(data.favorite_scenes);
         _favoritesKnown = true;
+        if (data.ok && _presets) _presets.suggest = null;
         _updateFavoritesRings();
         _applySceneVisibility();
       }
@@ -7548,7 +7604,8 @@ var qrcode = function() {
       const has = data.heads > 0 || (data.disco_lights_n || 0) > 0;
       // The main-menu Disco Ball switch only exists once a disco ball is set up (Admin > Pointing).
       document.getElementById('disco-block')?.classList.toggle('hidden', !(has && data.disco_configured !== false));
-      document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
+      // Only with a laser on the Map: a swivel with one, a Laser Background or a Scorpion.
+      document.getElementById('laser-btn')?.classList.toggle('hidden', !data.laser_lights);
       document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
       // Lasers switched off in Devices: the button stays but greys out (it does nothing).
       document.getElementById('laser-btn')?.classList.toggle('blocked', data.lasers_allowed === false);

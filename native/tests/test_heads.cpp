@@ -6,6 +6,7 @@
 #include <string.h>
 #include "heads.h"
 #include "amki.h"
+#include "scorp.h"
 #include "scenes.h"
 #include "scene_math.h"
 using namespace scenes;
@@ -39,7 +40,7 @@ static int play(int argc, char **argv, bool slow) {
       hd.paint(i, on[i] ? paint_of(sc, i, t, live) : Rgb{0, 0, 0});
     }
     hd.tick(in); hd.write(t, dmx);
-    { AmkiIn a; a.now = a.grid_t = t; a.dt = .04; a.scene = sc; a.speed = sp; a.beat_s = beat; a.lasers = las; a.swivel_lasers = hd.lasering(); am.tick(a); const Rgb c = paint_of(sc, 9, t, live); ab[7] = gamma22(c.r); ab[8] = gamma22(c.g); ab[9] = gamma22(c.b); ab[10] = 2; am.write(ab);
+    { AmkiIn a; a.now = a.grid_t = t; a.dt = .04; a.scene = sc; a.speed = sp; a.beat_s = beat; a.lasers = las; a.swivel_lasers = hd.lasering(); a.big_lasers = big_laser_scene(sc); am.tick(a); const Rgb c = paint_of(sc, 9, t, live); ab[7] = gamma22(c.r); ab[8] = gamma22(c.g); ab[9] = gamma22(c.b); ab[10] = 2; am.write(ab);
       if (!las && (ab[1] || ab[2] || ab[3] || ab[4])) amk_bad++; }
     t = t + 0.04; done++; left--;
     for (int i = 0; i < n; i++) if (kind[i] != HEAD_LASER && dmx[addr[i] + head_channels(kind[i]) - 1]) reset_bad++;

@@ -55,6 +55,8 @@ class _Eng(object):
     """
     skip_current_light = sl.SceneEngine.skip_current_light
     undo_mapping = sl.SceneEngine.undo_mapping
+    def first_preset(self):                # collaborator of _finish_mapping (favorite presets, 2026-12-31; hil/test_favorite_presets.py)
+        pass
     assign_mapping_position = sl.SceneEngine.assign_mapping_position
     _finish_mapping = sl.SceneEngine._finish_mapping
     _end_virtual_stage = sl.SceneEngine._end_virtual_stage   # _finish_mapping leaves Map's virtual stage (2026-10-14)

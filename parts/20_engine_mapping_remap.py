@@ -1252,6 +1252,7 @@ class _EngineMappingRemapMixin:
                 strip_dir[stage_idx] = self._mapping_dirs.get(disc_idx, 1)
         self._strip_dir = dict(strip_dir)
         self._build_slots()
+        self.first_preset()
         # Save stable device IDs so the health monitor can auto-reconnect a device
         # that came back on a new DHCP IP (common for bridged 192.168.68.x devices).
         # _last_scan_ids only knows devices that answered THIS session's scan. A light that was

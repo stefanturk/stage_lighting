@@ -1,5 +1,5 @@
 class _EngineBrightnessCrossfadeMixin:
-    def _bri_apply(self, r, g, b, on, strip=False, white=False):
+    def _bri_apply(self, r, g, b, on, strip=False, white=False, window=False):
         """Remap a frame pixel's brightness (value) into the live global window
         [bri_min, bri_max] — the final transform before the real driver, so the window
         caps/floors EVERY scene without touching their render loops.
@@ -29,7 +29,8 @@ class _EngineBrightnessCrossfadeMixin:
             return r, g, b, on, False
         # Hollywood is the heads' white searchlights and nothing else: true white (not the scene
         # colour greys borrow below) at full, past the window -- "VERY BRIGHT" was the ask.
-        if self.current == 'hollywood':
+        # (window=True: its background with no swivels, which is Dim's colour and keeps to the window)
+        if self.current == 'hollywood' and not window:
             return r, g, b, on, False
         # The table carries the CEILING and the FLOOR alongside it — needed for the normal remap
         # below and ALSO for DARK_REST_SCENES' "don't go fully black" substitution, so both paths

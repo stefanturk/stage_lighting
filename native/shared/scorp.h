@@ -14,6 +14,7 @@ enum ScorpLimit : int8_t { SL_NONE = -1, SL_HI, SL_LO, SL_STRAIGHT };
 void scorp_set_limit(ScorpAim &a, int which, double v);         // Stage Lighting's rules: highest never under lowest, straight kept between
 double scorp_straight(const ScorpAim &a);
 
+bool big_laser_scene(int scene);  // the big lasers are on in it by themselves
 struct ScorpIn {
   double now, beat_s, grid_t;          // as in HeadIn
   int scene, speed;

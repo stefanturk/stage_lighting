@@ -1034,24 +1034,76 @@ class _EngineCoreSirenMixin:
         u = max(0.0, min(1.0, u))
         return u * u * (3.0 - 2.0 * u)
 
+    # Hollywood with no swivels (2026-12-31): everything at Dim's level in the stage colour while one light at a time turns
+    # bright white, going round the map like the searchlights. Seconds a light by the speed knob, then how long each
+    # one takes to come up and to sink back (the next one is already coming up).
+    HOLLYWOOD_STEP_S = (1.5, 1.0, 0.75, 0.5)
+    HOLLYWOOD_IN_S, HOLLYWOOD_OUT_S = 0.12, 0.3
+
+    @staticmethod
+    def _hollywood_tour(spots):
+        """The order the white goes in, as places in `spots` [(col, row, cols, rows)]: round the middle of the map,
+        clockwise as drawn from the top left; on a single row, left to right and back."""
+        def at(k):
+            c, r, nc, nr = spots[k]
+            return (2.0 * c / (nc - 1) - 1.0 if nc > 1 else 0.0), (2.0 * r / (nr - 1) - 1.0 if nr > 1 else 0.0)
+        ks = list(range(len(spots)))
+        if len({s[1] for s in spots}) <= 1:
+            ks.sort(key=lambda k: spots[k][0])
+            return ks + ks[-2:0:-1]
+        start = math.atan2(-1.0, -1.0)
+        return sorted(ks, key=lambda k: (round((math.atan2(at(k)[1], at(k)[0]) - start) % (2.0 * math.pi), 6)
+                                         % round(2.0 * math.pi, 6), -math.hypot(*at(k)), k))
+
     def _hollywood_loop(self):
         """Hollywood: the whole stage dark except the moving heads, white LED, sweeping the sky
         slowly (HeadMotion's "hollywood" row does the moving). Colour, speed and drift don't
-        change the light; speed only paces the heads. Repainted every half second so nothing
-        else (a stray flash, a late write) can leave a light on."""
-        dmx = _DMX[0]
-        heads = set()
-        for i, a in enumerate(self.light_map):
-            if a and is_dmx(a) and dmx is not None and dmx.is_head(dmx_start(a)):
-                heads.update(self._dev_slot_list(i))
-        # The heads show the white LED alone (HeadMotion.WHITE_LED, user 2026-10-13).
+        change the light; speed only sets how low the heads dip. Repainted every half second so nothing
+        else (a stray flash, a late write) can leave a light on. With no swivel switched on: _hollywood_tour."""
+        turn, since = 0, time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
-            for s_ in range(self._n_slots()):
-                if s_ in heads:
-                    self._set_slot(s_, 255, 255, 255)
-                else:
-                    self._set_slot(s_, 0, 0, 0)
-            self._tls.stop.wait(0.5)
+            dmx = _DMX[0]
+            heads, spots, devs = set(), [], []
+            for i, a in enumerate(self.light_map):
+                if not a:
+                    continue
+                st = dmx_start(a) if is_dmx(a) and dmx is not None else None
+                if st is not None and dmx.is_head(st):
+                    if dmx.head_is_on(st):
+                        heads.update(self._dev_slot_list(i))
+                elif st is None or not (dmx.is_scorp(st) or dmx.is_fog(st)):    # (those are no spotlight)
+                    devs.append(i)
+                    spots.append(self._grid_pos(i))
+            if heads or not devs:
+                # The heads show the white LED alone (HeadMotion.WHITE_LED, user 2026-10-13).
+                for s_ in range(self._n_slots()):
+                    v = 255 if s_ in heads else 0
+                    self._set_slot(s_, v, v, v)
+                self._tls.stop.wait(0.5)
+                continue
+            tour = self._hollywood_tour(spots)
+            step = self.HOLLYWOOD_STEP_S[max(0, min(3, int(self.scene_speeds.get("hollywood", 1))))]
+            now = time.monotonic()
+            if now - since > 5.0 * step:        # (a long stall: carry on, don't race through the lights)
+                since = now
+            while now - since >= step:
+                turn, since = turn + 1, since + step
+            up = HeadMotion._ease((now - since) / self.HOLLYWOOD_IN_S)
+            down = 1.0 - HeadMotion._ease((now - since) / self.HOLLYWOOD_OUT_S)
+            lit = {tour[turn % len(tour)]: up}
+            if turn:
+                last = tour[(turn - 1) % len(tour)]
+                lit[last] = max(down, lit.get(last, 0.0))
+            base = self._dim_rgb(*self._live_color_eased())
+            for k, i in enumerate(devs):
+                a = self.light_map[i]
+                dark = a in self._dim_off_ips       # Devices: this kind of strip is not "Lit when Dim"
+                bg = (0, 0, 0) if dark else self._bri_apply(*base, True, window=True, strip=self._bri_kind(i))[:3]
+                w = lit.get(k, 0.0)
+                c = tuple(int(round(v + (255 - v) * w)) for v in bg)
+                for s_ in self._dev_slot_list(i):
+                    self._set_slot(s_, *c)
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _discoball_loop(self):
         """Disco Ball (Hold): everything dark except what throws light on the ball -- every swivel

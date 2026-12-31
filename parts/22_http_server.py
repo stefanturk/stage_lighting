@@ -396,6 +396,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/follow":
                 # Follow spot: which swivel follows whom, the saved curves' angles, live positions.
                 self._json(engine.heads.follow.state())
+            elif self.path == "/favorites":     # the Scenes window's presets
+                self._json(engine.presets_state())
             elif self.path == "/dash_addr":
                 # Where another device can open this dashboard (None = hide the Admin QR).
                 self._json({"url": _dash_address(self.server.server_address[1])})
@@ -504,7 +506,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                               if dmx_output().enabled and dmx_output().any_heads_on else 0),
                     "fog": engine.fog.state(),      # None = no fog machine
                     "laser_on": engine.heads.laser_on,
-                    "lasers_allowed": dmx_output().lasers_on,
+                    # The LASER button: hidden with no laser on the Map (2026-12-31), greyed when every kind there
+                    # is switched off in Devices.
+                    "laser_lights": len(_laser_lights(engine)),
+                    "lasers_allowed": any(_laser_lights(engine)),
                     "head_point": dict(engine.heads.point_state(),
                                        spot_lights=engine.spot_light_state(),
                                        rooms=room_list()),
@@ -1284,6 +1289,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/favorites":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
+                if "scenes" in body:            # the whole choice at once: a preset, or Undo
+                    names = body["scenes"]
+                    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                        self.send_response(400); self.end_headers(); return
+                    ok, err = engine.set_favorites(names)
+                    self._json({"ok": ok, "error": err, "favorite_scenes": engine.all_favorites()})
+                    return
                 scene = body.get("scene")
                 favorite = bool(body.get("favorite"))
                 if scene not in SceneEngine.AUTO_SCENES and scene not in SceneEngine.HOLD_SCENES:
@@ -2138,6 +2150,26 @@ def _kill_port(port):
                 pass
     except (subprocess.CalledProcessError, FileNotFoundError, ValueError, OSError):
         pass
+
+
+def _laser_lights(engine):
+    """[may it laser?] for each light on the Map with a laser that is switched on: the RGB+Laser swivels, the Laser
+    Backgrounds and the Scorpions."""
+    dmx, out = dmx_output(), []
+    if not dmx.enabled:
+        return out
+    for a in list(engine.light_map):
+        if not a or not is_dmx(a):
+            continue
+        st = dmx_start(a)
+        if st in dmx.rgb_head_starts:
+            if dmx.heads_on:
+                out.append(dmx.lasers_on)
+        elif st == dmx.amki_start:
+            out.append(dmx.amki_lasers_on)
+        elif dmx.is_scorp(st):
+            out.append(dmx.scorp_lasers_on)
+    return out
 
 
 def _wireless_counts(engine):

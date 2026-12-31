@@ -576,6 +576,7 @@ class HeadMotion:
         self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.held = None            # (scene, monotonic time) while its button is held down
+        self._x_out = set()         # the heads skipping the X that runs now (see _x_sits_out)
         self._x_want = None         # (scene, monotonic time): a held button asked for the X
         self._entry = False         # a reset spin was just entered: set its clock (see ENTRY_S)
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
@@ -843,7 +844,20 @@ class HeadMotion:
             return 0.0
         return max(d["r"], d["g"], d["b"]) / 255.0 if d["on"] else 0.0
 
-    def _scene_changed(self, name, now):
+    def _x_sits_out(self, dmx, name):
+        """The heads that skip the wake-up X into scene `name`: their beam stays dark in it (Dim; the lasers' scenes;
+        Aurora's rings), so they go straight to the scene's own move ("they should not do X when going to a scene with
+        no swivels anyway. Just skip and do the regular animation", 2026-12-31). Held buttons too."""
+        team = {s: t for s, t in self._team(dmx).items() if dmx.head_is_on(s)}
+        role = self.HEAD_ROLE.get(name, "light")
+        if role == "dark":
+            return set(team), team
+        out = self._sitting_out(dmx, name, team)
+        if role == "ring_only" or (name in self.WHEEL_OFF and dmx.lasers_on):
+            out = out | {s for s in team if not dmx.is_wheel(s)}
+        return out, team
+
+    def _scene_changed(self, name, now, dmx):
         _exit = getattr(self.engine, "_dim_exit_mono", -1e9)
         woke = (self.scene in SceneEngine.WAKE_SCENES
                 and now - _exit < self.DIM_WAKE_S
@@ -871,7 +885,9 @@ class HeadMotion:
             self.phase = self._station0 = float(math.floor(self.phase) + 1)
         self._rollout = None
         if woke and name not in self.NO_X:
-            self._rollout = (name, now, dict(self.pos))
+            self._x_out, team = self._x_sits_out(dmx, name)
+            if set(team) - self._x_out:
+                self._rollout = (name, now, dict(self.pos))
 
     def rollout(self, name):
         """A scene button was held: keep the heads lit at full while it is held. A Hold-row
@@ -886,7 +902,7 @@ class HeadMotion:
         running. Weight 1 = the rollout owns the head, easing to 0 as the scene's move takes
         over; lit: the beam is on (through the X, its hold and the turn to the audience)."""
         ro = self._rollout
-        if ro is None or ro[0] != self.scene:
+        if ro is None or ro[0] != self.scene or start in self._x_out:
             return None
         u = now - ro[1]
         a, h, b, e = self.ROLLOUT_STAGES
@@ -1335,8 +1351,8 @@ class HeadMotion:
                     + 0.4 * math.sin(2.0 * math.pi * self.beats / p2 + 1.7 * ph))
         return lo + (1.0 - lo) * (0.5 + 0.5 * x)
 
-    # The AMKI laser light's lasers (DmxOutput.AMKI_CH). They only play while the swivels' lasers
-    # do, and the Devices "Lasers" box rules them too ("I only want to use lasers when the other
+    # The AMKI laser light's lasers (DmxOutput.AMKI_CH). They play while the swivels' lasers do
+    # and in every scene with the big lasers on (SCORP_LOOK, 2026-12-31), and the Devices "Lasers" box rules them too ("I only want to use lasers when the other
     # lasers are on", 2026-10-17); AMKI_GATE_S eases them in and out with the swivels'.
     # All four lasers (red L, green, red R, blue) breathe on their own clock, a quarter of a cycle
     # apart: each fades out over AMKI_LASER_FADE_S, stays off AMKI_LASER_OFF_S, fades back in, and
@@ -1377,7 +1393,10 @@ class HeadMotion:
     def _tick_amki(self, dmx, now, dt):
         eng = self.engine
         name = getattr(eng, "current", None) or "off"
-        want = 1.0 if (self.laser_on and dmx.amki_lasers_on) else 0.0
+        # With the swivels' lasers, and in every scene that has the big standalone lasers on, whether or not one is
+        # connected ("AMKI party laser should fire whenever the standalone big lasers are on", 2026-12-31).
+        big = self.SCORP_LOOK.get(name, self.SCORP_LOOK["off"])[0] and not getattr(eng, "_mapping_active", False)
+        want = 1.0 if ((self.laser_on or self.laser_held or big) and dmx.amki_lasers_on) else 0.0
         self._amki_gate += (want - self._amki_gate) * min(1.0, dt / self.AMKI_GATE_S)
         g = self._amki_gate
         speed = max(0, min(3, int(getattr(eng, "scene_speeds", {}).get(name, 1))))
@@ -2578,7 +2597,7 @@ class HeadMotion:
         name = getattr(eng, "current", None) or "off"     # None until the engine is built
         self._tick_now = now
         if name != self.scene:
-            self._scene_changed(name, now)
+            self._scene_changed(name, now, dmx)
         spec = self.spec
         block = spec["block"]
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))

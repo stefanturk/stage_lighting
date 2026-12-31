@@ -1,6 +1,6 @@
 // The AMKI "15 Eyes" laser background: four lasers that breathe in turn, UV LEDs, a laser motor, and RGB LEDs painted like a par.
 // A port of Stage Lighting's HeadMotion._tick_amki, checked against it by test_heads.cpp.
-// Its lasers play only while the swivels' lasers do, so with "lasers" off in the settings they are always 0.
+// Its lasers play with the swivels' lasers and in every scene that has the big standalone lasers on. With "lasers" off in the settings they are always 0.
 #pragma once
 #include <stdint.h>
 #include "scenes.h"
@@ -12,6 +12,7 @@ struct AmkiIn {
   double beat_s, grid_t;               // as in HeadIn
   bool lasers = false;                 // the lasers switch
   bool swivel_lasers = false;          // a swivel's laser is on right now (Heads::lasering)
+  bool big_lasers = false;             // big_laser_scene(scene), also with no big laser connected; false while lights are being found
 };
 class Amki {
  public:

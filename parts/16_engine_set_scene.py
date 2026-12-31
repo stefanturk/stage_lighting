@@ -1090,7 +1090,84 @@ class _EngineSetSceneMixin:
         """Every favorited scene, Hold row included: what /state publishes and the board shows."""
         return sorted(self.favorite_scenes | self.favorite_hold)
 
+    # Which scenes to show for which lights ("favorite presets", 2026-12-31): four a row, picked from what each scene does
+    # with bulbs, strips, swivels and big lasers. Everybody is taken to have some bulbs. KEEP IN SYNC with
+    # native/shared/presets.cpp (hil/test_favorite_presets.py compares them).
+    FAVORITE_PRESETS = {
+        "bulbs": ("Bulbs", "ocean aurora ghosts sparkle  rainbow fireworks mirror subdivide  "
+                           "disco checkers heartbeat core  strobe everywhereallatonce siren lightsabers"),
+        "strips": ("Strips", "ocean jellyfish chase sparkle  rainbow fireworks layers subdivide  "
+                             "ripple shift disco heartbeat  strobe everywhereallatonce siren lightsabers"),
+        "swivels": ("Swivels", "ocean sparkle chase ghosts  mirror rainbow subdivide fireworks  "
+                               "radar shift disco checkers  siren lightsabers everywhereallatonce discoball"),
+        "lasers": ("Big lasers", "ocean aurora ghosts sparkle  fireworks rainbow mirror subdivide  "
+                                 "heartbeat radar disco shift  siren lightsabers strobe everywhereallatonce"),
+        "mixed": ("Mixed rig", "ocean aurora chase sparkle  rainbow mirror fireworks subdivide  "
+                               "disco shift radar heartbeat  strobe everywhereallatonce siren lightsabers"),
+    }
+
+    def preset_scenes(self, preset):
+        """The scenes of one preset. Disco Ball only with a ball set up; Strobe takes its place."""
+        names = self.FAVORITE_PRESETS[preset][1].split()
+        return [("strobe" if n == "discoball" and not self.disco_configured() else n) for n in names]
+
+    def fitting_preset(self):
+        """The preset for the lights on the Map: bulbs plus one other kind = that kind, two or more = Mixed rig."""
+        dmx, kinds = dmx_output(), set()
+        for i, a in enumerate(list(self.light_map)):
+            if not a:
+                continue
+            if not is_dmx(a):
+                if self._seg_counts.get(i, 1) > 1 and i not in self._bulb_string_indices:
+                    kinds.add("strips")
+                continue
+            st = dmx_start(a)
+            if dmx.is_head(st):
+                if dmx.head_is_on(st):
+                    kinds.add("swivels")
+            elif dmx.is_scorp(st) or st == dmx.amki_start:
+                kinds.add("lasers")
+        return "bulbs" if not kinds else kinds.pop() if len(kinds) == 1 else "mixed"
+
+    def presets_state(self):
+        """What the Scenes window's preset list needs. suggest: the fitting preset, when the lights changed since the
+        scenes were last chosen; the page only offers it, nothing switches by itself."""
+        fit = self.fitting_preset()
+        seen, now = load_settings().get("favorites_fit"), set(self.all_favorites())
+        return {"presets": [{"id": k, "name": v[0], "scenes": self.preset_scenes(k)}
+                            for k, v in self.FAVORITE_PRESETS.items()],
+                "suggest": fit if fit != seen and set(self.preset_scenes(fit)) != now else None}
+
+    def set_favorites(self, scenes):
+        """Every row at once (a preset, or Undo). Each row needs 1 to 4 scenes. (ok, error)."""
+        rows = dict(self.SCENE_GROUPS, HOLD=self.HOLD_SCENES)
+        want = set(scenes)
+        if want - {n for names in rows.values() for n in names}:
+            return False, "unknown scene"
+        if not all(1 <= len(want & set(names)) <= self.FAVORITE_ROW_MAX for names in rows.values()):
+            return False, "each row shows 1 to %d scenes" % self.FAVORITE_ROW_MAX
+        self.favorite_hold = want & set(self.HOLD_SCENES)
+        self.favorite_scenes = want - self.favorite_hold
+        save_settings_keys(favorite_scenes=sorted(self.favorite_scenes), favorite_hold=sorted(self.favorite_hold),
+                           favorites_fit=self.fitting_preset())
+        return True, None
+
+    def first_preset(self):
+        """The first map of real lights, with scenes never chosen: start on the preset that fits them."""
+        s = load_settings()
+        if any(k in s for k in ("favorite_scenes", "favorite_hold", "favorites_fit")):
+            return
+        if any(a and a != "0.0.0.0" for a in self.light_map):
+            self.set_favorites(self.preset_scenes(self.fitting_preset()))
+
     def set_favorite(self, scene, favorite):
+        """set_favorite_one, and remember which lights this choice was made for (presets_state)."""
+        ok, err = self._set_favorite_one(scene, favorite)
+        if ok:
+            save_settings_keys(favorites_fit=self.fitting_preset())
+        return ok, err
+
+    def _set_favorite_one(self, scene, favorite):
         """Toggle whether a scene is in use: shown on the board and, for the Dark/Normal/Crazy
         rows, eligible for Auto Scene. Refused: a 5th favorite in a row (the board shows 4), and
         un-favoriting the last one in an auto row (Auto Scene needs a pick at every energy).

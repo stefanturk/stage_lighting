@@ -14,7 +14,7 @@ static double breath(double u) {
 static uint8_t laser_dmx(double v) { if (v < 0.02) return 0; v = fmin(1.0, v); return (uint8_t)nearbyint(40 + (255 - 40) * (1.0 - (1.0 - v) * (1.0 - v))); }
 void Amki::tick(const AmkiIn &in) {
   const int sp = in.speed < 0 ? 0 : in.speed > 3 ? 3 : in.speed, sc = in.scene;
-  gate_ += ((in.swivel_lasers && in.lasers ? 1.0 : 0.0) - gate_) * fmin(1.0, in.dt / GATE_S);
+  gate_ += (((in.swivel_lasers || in.big_lasers) && in.lasers ? 1.0 : 0.0) - gate_) * fmin(1.0, in.dt / GATE_S);
   ph_ = pymod(ph_ + in.dt / ((2.0 * FADE + OFF + ON) * SLOW[sp]), 1.0);
   double lv[4]; for (int k = 0; k < 4; k++) lv[k] = breath(pymod(ph_ + k / 4.0, 1.0)) * gate_;
   if (sc != scene_) { scene_ = sc; t0_ = in.now; }

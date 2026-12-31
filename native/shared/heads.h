@@ -119,6 +119,7 @@ class Heads {
   void spin(int k, double sign, const char *key, double lag, double &pan, double &tilt, double &beam, long &lap, double &u) const;
   void station(double sign, int d, double &pan, double &tilt, double &beam) const;
   void stroke(int k, int side, double &pan, double &tilt, double &beam);
+  bool sits_out_x(const Head &h) const;
   bool rollout(const Head &h, double &pan, double &tilt, double &w, bool &lit);
   void colour_tick(const bool *wheel_lit, int nwheels, Rgb &out);
   void match_tints(Rgb col, int first_wheel, bool *has, Rgb *tint) const;

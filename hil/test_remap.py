@@ -81,6 +81,8 @@ class _Eng(object):
     assign_mapping_position = sl.SceneEngine.assign_mapping_position
     skip_current_light = sl.SceneEngine.skip_current_light
     undo_mapping = sl.SceneEngine.undo_mapping
+    def first_preset(self):                # collaborator of _finish_mapping (favorite presets, 2026-12-31; hil/test_favorite_presets.py)
+        pass
     cancel_mapping = sl.SceneEngine.cancel_mapping
     done_mapping = sl.SceneEngine.done_mapping
     finish_mapping_scan = sl.SceneEngine.finish_mapping_scan

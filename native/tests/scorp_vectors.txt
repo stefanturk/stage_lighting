@@ -1,6 +1,6 @@
 # made by gen_scorp_vectors.py: Stage Lighting's own Scorpion code, run on a fake clock
 # sha1 04_dmx_driver.py ad6aeb5275f3
-# sha1 05_head_motion.py 2d50ddcce5b4
+# sha1 05_head_motion.py 88af46adb70c
 case 2 1 8 380 0 100 0 0 390 7 100 0 0
 run 12 0 1 0.5 255 60 10 1 1 1 0 -1 -1 0
 at 0 00ac000000404000000000ac0000004040000000

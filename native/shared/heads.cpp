@@ -210,6 +210,14 @@ void Heads::hold(int scene, double now) {
   if (scene < 0 || scene >= HEAD_SCENES) return;
   if (MOVES[scene].pace != HOLD && !(MOVES[scene].flags & NO_X)) { x_want_ = scene; x_want_t_ = now; }
 }
+// Skips the crossed beams on the way into this scene, because its beam stays dark in it: Dim, the lasers' scenes, Aurora's rings.
+bool Heads::sits_out_x(const Head &h) const {
+  const bool wheel = h.kind == HEAD_WHEEL, owns = (m_->flags & WHEEL_OFF) && in_->lasers;
+  if (m_->role == DARK) return true;
+  if (!wheel) return m_->role == RING_ONLY || owns;
+  if (owns) for (int i = 0; i < n_; i++) if (h_[i].kind == HEAD_LASER && h_[i].placed) return true;
+  return false;
+}
 void Heads::changed(int scene, double now) {
   bool x = (scene_ == S_OFF || scene_ == S_DIM || scene_ == HOLLYWOOD) && now - dim_exit_ < 3.0 && dim_exit_ - dim_prev_ >= 30.0;
   if (x_want_ == scene && now - x_want_t_ < 3.0) x = true;
@@ -221,7 +229,8 @@ void Heads::changed(int scene, double now) {
   if (m_->swing > 0 && m_->block == SPIN) phase_ = floor(phase_) + 0.25;      // mid-swing, facing the audience, at full speed
   if (m_->block == STATION) phase_ = station0_ = floor(phase_) + 1;
   unmeasure(); ro_scene_ = -1;
-  if (x && !(m_->flags & NO_X)) { ro_scene_ = scene; ro_t_ = now; for (int i = 0; i < n_; i++) { h_[i].ro_pan = h_[i].has_pos ? h_[i].pan : 0; h_[i].ro_tilt = h_[i].has_pos ? h_[i].tilt : 0; } }
+  bool any = false; for (int i = 0; i < n_; i++) if (!sits_out_x(h_[i])) any = true;
+  if (x && any && !(m_->flags & NO_X)) { ro_scene_ = scene; ro_t_ = now; for (int i = 0; i < n_; i++) { h_[i].ro_pan = h_[i].has_pos ? h_[i].pan : 0; h_[i].ro_tilt = h_[i].has_pos ? h_[i].tilt : 0; } }
 }
 
 void Heads::sign_lag(const Head &h, double &sign, double &lag, char *key) const {
@@ -390,6 +399,7 @@ void Heads::pose(Head &h, double &pan, double &tilt, double &beam) {
 
 bool Heads::rollout(const Head &h, double &pan, double &tilt, double &w, bool &lit) {
   if (ro_scene_ < 0 || ro_scene_ != scene_) return false;
+  if (sits_out_x(h)) return false;
   const double u = in_->now - ro_t_, a = RO[0], hd = RO[1], b = RO[2], e = RO[3];
   if (u >= a + hd + b + e) { ro_scene_ = -1; return false; }
   const double aim = head_aim(h.aim), xp = 125.0 * h.side + aim, xt = 50.0, fp = 30.0 * h.side + aim, ft = 70.0; w = 1.0; lit = true;
