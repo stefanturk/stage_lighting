@@ -50,17 +50,18 @@ void govee_blend(const Rgb *p, int np, Rgb *out, int n) {
     out[i] = Rgb{(uint8_t)(p[a].r + (p[b].r - p[a].r) * f + .5), (uint8_t)(p[a].g + (p[b].g - p[a].g) * f + .5), (uint8_t)(p[a].b + (p[b].b - p[a].b) * f + .5)};
   }
 }
+uint32_t GoveeStrip::mark(const Rgb *c, int n) { uint32_t h = 2166136261u; for (int i = 0; i < n; i++) { h = (h ^ c[i].r) * 16777619u; h = (h ^ c[i].g) * 16777619u; h = (h ^ c[i].b) * 16777619u; } return h; }
 GoveeStrip::Send GoveeStrip::due(const Rgb *c, int n, double now) const {
   if (arm_ == 0) return BRIGHT;
   if (arm_ < 3 && now - arm_t_ < 0.0999) return NONE;
   if (arm_ == 1) return ON;
   if (arm_ == 2) return FRAME;
   const double since = now - t_;
-  return since >= (n == n_ && !memcmp(c, last_, n * sizeof *c) ? 1.0 : MIN_S) ? FRAME : NONE;
+  return since >= (n == n_ && mark(c, n) == last_ ? 1.0 : MIN_S) ? FRAME : NONE;
 }
 void GoveeStrip::sent(Send s, const Rgb *c, int n, double now) {
   if (s == BRIGHT) { arm_ = 1; start_ = arm_t_ = now; }
   else if (s == ON) { arm_ = 2; arm_t_ = now; }
-  else if (s == FRAME) { t_ = arm_ == 2 ? start_ : now; arm_ = 3; n_ = n; memcpy(last_, c, n * sizeof *c); }      // (Stage Lighting counts the first one from the start of the wake)
+  else if (s == FRAME) { t_ = arm_ == 2 ? start_ : now; arm_ = 3; n_ = n; last_ = mark(c, n); }      // (Stage Lighting counts the first one from the start of the wake)
 }
 }  // namespace scenes

@@ -10,7 +10,7 @@ namespace scenes {
 #ifndef PLUG_MAX_PIECES
 #define PLUG_MAX_PIECES 120
 #endif
-constexpr int MAX_BULBS = 20, MAX_STRIPS = 8, MAX_PIECES = PLUG_MAX_PIECES, GOVEE_PORT = 4003, GOVEE_SCAN_PORT = 4001, GOVEE_REPLY_PORT = 4002;
+constexpr int MAX_BULBS = 28, MAX_STRIPS = 16, MAX_PIECES = PLUG_MAX_PIECES, GOVEE_PORT = 4003, GOVEE_SCAN_PORT = 4001, GOVEE_REPLY_PORT = 4002;
 extern const char *const GOVEE_SCAN;                 // the question every Govee light answers
 int govee_packet(char *out, size_t cap, Rgb c);      // one colour, as text. Returns its length
 
@@ -46,7 +46,8 @@ class GoveeStrip {
   void rearm() { arm_ = 0; n_ = 0; }
   static constexpr double MIN_S = 0.05;              // 20 a second at most. Stage Lighting sends up to 40, but this radio also carries the page
  private:
-  Rgb last_[MAX_PIECES]; int n_ = 0, arm_ = 0; double t_ = 0, arm_t_ = 0, start_ = 0;
+  static uint32_t mark(const Rgb *c, int n);         // a fingerprint of a frame, to see that nothing changed: a copy each would take 10 KB
+  uint32_t last_ = 0; int n_ = 0, arm_ = 0; double t_ = 0, arm_t_ = 0, start_ = 0;
 };
 
 }  // namespace scenes

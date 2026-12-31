@@ -12,6 +12,8 @@ static const double CAP = 5.0;
 
 static double mx(double a, double b) { return a > b ? a : b; }
 static double mn(double a, double b) { return a < b ? a : b; }
+static float mx(float a, float b) { return a > b ? a : b; }
+static float mn(float a, float b) { return a < b ? a : b; }
 
 BeatTint beat_tint(int scene, Rgb w) {
   BeatTint t;
@@ -21,22 +23,25 @@ BeatTint beat_tint(int scene, Rgb w) {
 }
 
 Rgb beat_flash(Rgb c, bool capped, double blend, const BeatTint &tint) { return beat_flash_cap(c, capped ? CAP : -1, blend, tint); }
-Rgb beat_flash_cap(Rgb c, double cap, double blend, const BeatTint &tint) {
-  double o[3] = {(double)c.r, (double)c.g, (double)c.b}, p[3] = {o[0], o[1], o[2]};
-  double top = mx(o[0], mx(o[1], o[2]));
+template <class T> static inline Rgb flash_cap(Rgb c, T cap, T blend, const BeatTint &tint) {
+  const T TW = (T)tint.w, TR = (T)tint.r;
+  T o[3] = {(T)c.r, (T)c.g, (T)c.b}, p[3] = {o[0], o[1], o[2]};
+  T top = mx(o[0], mx(o[1], o[2]));
   if (top > 2) {
-    double k = 255.0 / top; if (cap >= 0) k = mn(k, cap);
+    T k = (T)255 / top; if (cap >= 0) k = mn(k, cap);
     for (int i = 0; i < 3; i++) p[i] = o[i] * k;
   }
-  double pm = mx(p[0], mx(p[1], p[2]));
-  if (tint.w > 0 && pm > 2) {
-    double t[3] = {tint.r, tint.g, tint.b}, k = pm / mx(mx(t[0], t[1]), mx(t[2], 1)); const double sum = pm + mn(p[0], mn(p[1], p[2]));
-    for (int i = 0; i < 3; i++) p[i] += ((tint.r < 0 ? sum - p[i] : t[i] * k) - p[i]) * tint.w;
+  T pm = mx(p[0], mx(p[1], p[2]));
+  if (TW > 0 && pm > 2) {
+    T t[3] = {TR, (T)tint.g, (T)tint.b}, k = pm / mx(mx(t[0], t[1]), mx(t[2], 1)); const T sum = pm + mn(p[0], mn(p[1], p[2]));
+    for (int i = 0; i < 3; i++) p[i] += ((TR < 0 ? sum - p[i] : t[i] * k) - p[i]) * TW;
   }
   uint8_t q[3];
-  for (int i = 0; i < 3; i++) { double v = p[i] * (1 - blend) + o[i] * blend; q[i] = v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)v; }
+  for (int i = 0; i < 3; i++) { T v = p[i] * (1 - blend) + o[i] * blend; q[i] = v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)v; }
   return Rgb{q[0], q[1], q[2]};
 }
+Rgb beat_flash_cap(Rgb c, double cap, double blend, const BeatTint &tint) { return flash_cap(c, cap, blend, tint); }
+Rgb beat_flash_quick(Rgb c, bool capped, float blend, const BeatTint &tint) { return flash_cap(c, capped ? (float)CAP : -1.0f, blend, tint); }
 
 double beat_rise_len(int style, double span_s) { return style == BEAT_SOFT ? span_s * SOFT_RISE_FRAC : style == BEAT_MED ? MED_RISE_S : 0; }
 double beat_rise(int style, double t, double to_beat, double d) {

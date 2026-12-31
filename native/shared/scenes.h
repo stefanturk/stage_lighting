@@ -2,7 +2,7 @@
 // Pure C++ (no Arduino calls) so it builds on the Mac and on the ESP32.
 // Python source of truth: stage_lighting/parts/17_engine_brightness_crossfade.py (_pulse_loop)
 // and parts/12_ocean_and_segments.py + 16_engine_set_scene.py (_ocean_thread).
-// Scope of this port: bulbs only (no strips), 1 to 4 rows, steady state (no entry fade,
+// Scope of this port: single lights and strips, 1 to 4 rows, steady state (no entry fade,
 // no colour-change wash). Colour is passed in already eased.
 #pragma once
 #include <stdint.h>
@@ -10,9 +10,10 @@
 namespace scenes {
 
 #ifndef PLUG_MAX_LIGHTS
-#define PLUG_MAX_LIGHTS 48
+#define PLUG_MAX_LIGHTS 512
 #endif
-constexpr int MAX_LIGHTS = PLUG_MAX_LIGHTS;      // places on the map, empty ones included (the plug drives at most 32 lights)
+constexpr int MAX_LIGHTS = PLUG_MAX_LIGHTS;      // places: every light on the map, empty squares included, and every piece of a strip
+constexpr int STAGE_CELLS = 48;                 // squares on the map
 
 // ---- Numbers ----
 // `real` is what every light's own sums use. On the plug (or with -DPLUG_SINGLE) that is float: its chip does float in hardware and double in software,
@@ -37,22 +38,40 @@ struct Rgb { uint8_t r, g, b; };
 // 2 rows = the first half is the back row, 3 or 4 rows = a grid. Rows are named as in its default "audience" layout:
 // 3 = stage back, stage front, audience; 4 = background, stage back, stage front, audience. Empty places are not live.
 // Build it once when the map changes; the scenes only read it. Scenes called without a stage get one full row.
+// A strip is ONE light on the map, but every piece of it is a place of its own here (_build_slots): it lies flat along its row, one step a
+// piece, left to right, and pushes its neighbours outward from the middle of the stage (_row_x_layout). So `n` counts places, `cells` lights.
 struct Stage {
-  int n = 0, rows = 1, cols = 1, nlive = 0;
+  int n = 0, cells = 0, rows = 1, cols = 1, nlive = 0, nstrips = 0;
   bool multi = false, two = false;       // a 3-4 row grid; a back/front pair
-  int  x[MAX_LIGHTS], y[MAX_LIGHTS];
+  // per place
+  int16_t x[MAX_LIGHTS]; int8_t y[MAX_LIGHTS];
+  uint8_t cell[MAX_LIGHTS];              // the light it belongs to
   bool live[MAX_LIGHTS];
-  int  live_ix[MAX_LIGHTS];              // the live places, in map order
-  real ux[MAX_LIGHTS];                   // 0..1 left to right over the live columns
-  int  band[MAX_LIGHTS];                 // which row, counting only rows that have a light
+  int16_t live_ix[MAX_LIGHTS];           // the live places, in map order
+  real u[MAX_LIGHTS];                    // along its strip: 0 at the end facing the middle of the stage, 1 at the outer end. 0 for a single light
+  real ux[MAX_LIGHTS];                   // 0..1 left to right over the live columns: a whole strip has its light's own
+  int8_t band[MAX_LIGHTS];               // which row, counting only rows that have a light
+  int8_t core[MAX_LIGHTS];               // Core: 0 = the middle, 1.. = how far outside it
   int  nbands = 1, front_band = 0;
-  int  core[MAX_LIGHTS];                 // Core: 0 = the middle, 1.. = how far outside it
-  void build(int n_cells, int n_rows, const bool *is_live = nullptr);
+  // per light on the map
+  int16_t first[STAGE_CELLS]; uint8_t count[STAGE_CELLS];      // its places
+  int8_t cx[STAGE_CELLS], cy[STAGE_CELLS]; bool on[STAGE_CELLS], right[STAGE_CELLS], air[STAGE_CELLS], flip[STAGE_CELLS];   // column, row, is there a light, does it run to the right, is it on Wi-Fi, is it plugged in at its outer end
+  int  nunits = 0; uint8_t unit[STAGE_CELLS];                  // the lights left to right, back to front in a column (_hold_units)
+  // pieces: how many places each light has (nullptr = 1 each). air: which lights are on Wi-Fi: Jellyfish and Ripple run the other way on those.
+  void build(int n_cells, int n_rows, const bool *is_live = nullptr, const uint8_t *pieces = nullptr, const bool *on_air = nullptr, const bool *flipped = nullptr);
   int  front_row() const { return rows == 4 ? 2 : 1; }   // of a grid
-  void row_span(int row, int &a, int &b) const;          // cells [a, b) of a row
+  void cell_span(int row, int &a, int &b) const;         // lights [a, b) of a row
+  void row_span(int row, int &a, int &b) const;          // places [a, b) of a row
+  bool strip(int c) const { return count[c] > 1; }
+  int  pieces(int i) const { return count[cell[i]]; }
+  int  seg(int i) const { return i - first[cell[i]]; }   // left to right, from 0
+  bool runs_right(int c) const { return right[c] != flip[c]; }                              // from its plug (_strip_run_dir)
+  int  wire(int c, int k) const { return first[c] + (runs_right(c) ? k : count[c] - 1 - k); }   // the place of piece k, counted from the plug
+  // Effects are tuned on a strip of 42 pieces; one with fewer, bigger pieces gets narrower ones (_slot_scale)
+  double scale(int i) const { const int k = count[cell[i]]; return k > 1 ? k / 42.0 : 1.0; }
   enum Zone { LEFT, RIGHT, FRONT, BACK, CENTER };
   bool has_back() const { return multi || two; }
-  void zone(Zone z, bool *in) const;     // live places in the zone, with Stage Lighting's fallbacks
+  void zone(Zone z, bool *in) const;     // live LIGHTS in the zone, with Stage Lighting's fallbacks
 };
 
 // ---- Dim (Stage Lighting scene id "dim", was "pulse") ----
@@ -91,8 +110,8 @@ struct DiscoState {
   long last_tick = -1;
   bool filling = true;
   int pos = 0;
-  int order[MAX_LIGHTS];
-  int n_order = 0;
+  int16_t order[MAX_LIGHTS], loose[MAX_LIGHTS];      // order: a place, or -1 - g for block g of every strip at once
+  int n_order = 0, n_loose = 0, n_groups = 0, n_heads = 0;
   real hue[MAX_LIGHTS];
   bool has[MAX_LIGHTS];
   double t0[MAX_LIGHTS];
@@ -121,18 +140,20 @@ struct CoreState { double t = 0.0; };
 void core_step(CoreState &st, double dt, double beat_s, int speed, double drift, int r, int g, int b, const Stage &sg, Rgb *out);
 // Heartbeat: a third of the mirror PAIRS flash on each tick in the complement, then melt back to a breathing floor.
 struct HeartbeatState {
-  bool init = false; int n = 0; double t = 0.0; long cur_bi = -1; uint32_t rng = 0x68E31DA4u;
-  int n_pairs = 0, pa[MAX_LIGHTS], pb[MAX_LIGHTS], order[MAX_LIGHTS], pos = 0, stage = 0, sizes[3] = {0, 0, 0};
-  bool prev[MAX_LIGHTS], in_cluster[MAX_LIGHTS], has_hsv[MAX_LIGHTS];
-  real hue_unit[MAX_LIGHTS], uh[MAX_LIGHTS], us[MAX_LIGHTS], uv[MAX_LIGHTS]; double fire_t[MAX_LIGHTS];
+  bool init = false; double t = 0.0; long cur_bi = -1; uint32_t rng = 0x68E31DA4u;      // everything is per light: a strip beats as one
+  struct Deck { int n_pairs = 0, pos = 0, stage = 0, sizes[3] = {0, 0, 0}; int8_t pa[STAGE_CELLS], pb[STAGE_CELLS], order[STAGE_CELLS]; bool prev[STAGE_CELLS]; } deck[2];      // single lights, strips
+  bool in_cluster[STAGE_CELLS], has_hsv[STAGE_CELLS];
+  real hue_unit[STAGE_CELLS], uh[STAGE_CELLS], us[STAGE_CELLS], uv[STAGE_CELLS]; double fire_t[STAGE_CELLS];
 };
 void heartbeat_step(HeartbeatState &st, double dt, double beat_s, int speed, double drift, int r, int g, int b, const Stage &sg, Rgb *out);
 // Split: the colour wipes along the row and back; behind it sits the faded complement, which brightens for 4 beats after the wipe leaves.
 // `beat_tap` is the tempo's beat length (the step length is derived from it).
 struct SplitState {
-  bool init = false; int track[MAX_LIGHTS]; double t = 0.0, pos_f = 0.0, prev_cyc = 0.0; uint32_t rng = 0xC2B2AE35u; int rv = 0, gv = 0, bv = 0;
+  bool init = false; int16_t track[MAX_LIGHTS]; double w_total = 0; double t = 0.0, pos_f = 0.0, prev_cyc = 0.0; uint32_t rng = 0xC2B2AE35u; int rv = 0, gv = 0, bv = 0;
   Rgb prim[MAX_LIGHTS], bulb_sec[MAX_LIGHTS], sec_base[MAX_LIGHTS]; double since[MAX_LIGHTS];
   bool has_prim[MAX_LIGHTS], was_sec[MAX_LIGHTS], has_since[MAX_LIGHTS];
+  // sparkles on strips: the opposite colour on the pale side (1), white on the coloured side (2)
+  int16_t bag[2][MAX_LIGHTS]; int bag_pos[2] = {1 << 20, 1 << 20}; uint8_t spark[MAX_LIGHTS]; double spark_on[MAX_LIGHTS], spark_off[MAX_LIGHTS]; real spark_hue[MAX_LIGHTS];
 };
 void split_step(SplitState &st, double dt, double beat_tap, int speed, double drift, int r, int g, int b, const Stage &sg, Rgb *out);
 
@@ -196,8 +217,8 @@ struct EverywhereState {
   int seq = 0;
   bool init = false;
   int held[3] = {0, 0, 0}, flash[3] = {0, 0, 0};
-  Rgb cell[MAX_LIGHTS];
-  bool lit[MAX_LIGHTS];
+  Rgb cell[STAGE_CELLS];
+  bool lit[STAGE_CELLS];
 };
 void everywhere_step(EverywhereState &st, double dt, double beat_s, int speed, int r, int g, int b, const Stage &sg, Rgb *out);
 

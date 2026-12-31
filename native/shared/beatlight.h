@@ -15,6 +15,7 @@ constexpr Rgb BEAT_WHITE{255, 255, 255};   // Stage Lighting's white with its wa
 struct BeatTint { double w = 0; double r = 0, g = 0, b = 0; };              // the flash leans w of the way to this colour
 BeatTint beat_tint(int scene, Rgb white);                                   // All 25 %, Layers and Ocean 15 % toward white (BEAT_TINT)
 // The same with any cap (below 0 = none). A tint with r < 0 leans toward the light's own opposite colour.
+Rgb beat_flash_quick(Rgb c, bool capped, float blend, const BeatTint &tint);      // for the many pieces of a strip: at most one step off
 Rgb beat_flash_cap(Rgb c, double cap, double blend, const BeatTint &tint);
 Rgb beat_flash(Rgb c, bool capped, double blend, const BeatTint &tint);     // capped: at most 5x brighter than the scene has it
 
