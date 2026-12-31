@@ -499,6 +499,29 @@ class StripDriver:
         and every other caller of frame(), stay exactly as they were."""
         self._rest[ip] = rest
 
+    def _arm(self, ip, now):
+        """The one-time wake before the first frame; see frame(). Caller holds self._lock."""
+        # pin firmware brightness before activating — dimming is done in color math,
+        # so the strip's own brightness must stay 100 no matter what the Govee app did
+        msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
+        _sendto_safe(self._sock, msg, ip, self.PORT, "brightness")
+        # The settle exists to let real firmware wake without flickering. There is no
+        # firmware in sim, and paying it there would be actively harmful: these sleeps
+        # are held UNDER self._lock, so N simulated strips serialize 0.2s x N on the
+        # first flush tick — 8 strips = 1.6s of wedged flush loop, which would show up
+        # as a fake stall and discredit the very telemetry being validated.
+        # (Holding the global lock across these is arguably wrong for real hardware
+        # too — the ritual only needs per-IP serialization — but that is a separate
+        # change, and frame_late_flush spiking on every real re-arm is now visible
+        # evidence for it rather than a hunch.)
+        _settle = 0.0 if _SIM_WIRE else 0.1
+        if _settle:
+            time.sleep(_settle)
+        self._send_razer(ip, self.RAZER_ON_PT)
+        self._razer_t[ip] = now
+        if _settle:
+            time.sleep(_settle)
+
     def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
         segment (its length IS the device's segment count — never hardcoded). Activates razer
@@ -519,26 +542,7 @@ class StripDriver:
         now = time.monotonic()
         with self._lock:
             if ip not in self._razer_t:
-                # pin firmware brightness before activating — dimming is done in color math,
-                # so the strip's own brightness must stay 100 no matter what the Govee app did
-                msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
-                _sendto_safe(self._sock, msg, ip, self.PORT, "brightness")
-                # The settle exists to let real firmware wake without flickering. There is no
-                # firmware in sim, and paying it there would be actively harmful: these sleeps
-                # are held UNDER self._lock, so N simulated strips serialize 0.2s x N on the
-                # first flush tick — 8 strips = 1.6s of wedged flush loop, which would show up
-                # as a fake stall and discredit the very telemetry being validated.
-                # (Holding the global lock across these is arguably wrong for real hardware
-                # too — the ritual only needs per-IP serialization — but that is a separate
-                # change, and frame_late_flush spiking on every real re-arm is now visible
-                # evidence for it rather than a hunch.)
-                _settle = 0.0 if _SIM_WIRE else 0.1
-                if _settle:
-                    time.sleep(_settle)
-                self._send_razer(ip, self.RAZER_ON_PT)
-                self._razer_t[ip] = now
-                if _settle:
-                    time.sleep(_settle)
+                self._arm(ip, now)
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
             send_colors = colors
             if self.pulse_blend != 1.0:
@@ -562,6 +566,25 @@ class StripDriver:
             self._last_wire[ip] = send_colors
             self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
             self._last_fill_wire.pop(ip, None)
+            self._last_t[ip] = now
+        return 1
+
+    def frame_native(self, nat, ip, slot, colors, force=False):
+        """frame() for the C++ path: `colors` is 3 bytes a piece, and the flash and the packet are
+        built in C++. Same wake, same dirty check, same keepalive, same bytes sent."""
+        now = time.monotonic()
+        with self._lock:
+            if ip not in self._razer_t:
+                self._arm(ip, now)
+            send = colors if self.pulse_blend == 1.0 else nat.flash(
+                slot, colors, self.pulse_blend, self.pulse_cap, self.pulse_tint)
+            if not force and self._last_wire.get(ip) == send \
+                    and now - self._last_t.get(ip, 0.0) < self.KEEPALIVE_S:
+                return 0
+            global _TX_STRIP_FRAMES
+            _TX_STRIP_FRAMES += 1
+            _sendto_safe(self._sock, nat.packet(send), ip, self.PORT, "razer")
+            self._last_wire[ip] = send
             self._last_t[ip] = now
         return 1
 
@@ -1221,6 +1244,87 @@ def _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now):
     return out
 
 
+# ── The same maths in C++ (native/strips.cpp) ─────────────────────────────────────
+NATIVE_VERSION = 1
+
+
+def native_lib():
+    """The compiled maths, or None: not built on this machine, an older build, or STAGE_NATIVE=0."""
+    if os.environ.get("STAGE_NATIVE") == "0":
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "build",
+                        "strips-%s-%s.so" % (sys.platform, os.uname().machine))
+    try:
+        lib = ctypes.CDLL(path)
+        if lib.sl_native_version() != NATIVE_VERSION:
+            return None
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+class NativeStrips:
+    """_desc_target + _strip_worker_slew + the flash + the packet, in C++. Holds each strip's
+    displayed colours itself (the worker's `wire` and `dim_snap`), so use one or the other."""
+
+    def __init__(self, bus, lib):
+        d, i, p = ctypes.c_double, ctypes.c_int, ctypes.c_void_p
+        lib.sl_strips_new.restype = p
+        lib.sl_strips_new.argtypes = [i, i, i] + [p] * 9
+        lib.sl_strips_free.argtypes = [p]
+        lib.sl_strips_forget.argtypes = [p, i]
+        lib.sl_strips_bri.argtypes = [p, p, p, p]
+        lib.sl_strips_comet.argtypes = [p, i, p, p, d]
+        lib.sl_strips_colors.argtypes = [p, i, i, d, d, p]
+        lib.sl_strips_flash.argtypes = [p, i, i, ctypes.c_char_p, d, d, d, d, d, d, p]
+        lib.sl_strips_packet.argtypes = [ctypes.c_char_p, i, p, i]
+        self._lib = lib
+        self._bri_gen = self._comet_gen = None
+        self._out = (ctypes.c_ubyte * (STRIP_MAX_SEGS * 3))()
+        self._pkt = ctypes.create_string_buffer(STRIP_MAX_SEGS * 4 + 100)
+        self._ctx = lib.sl_strips_new(STRIP_MAX_DEVICES, STRIP_MAX_SEGS, _STRIP_CTL_N, *[
+            ctypes.addressof(getattr(bus, a)) for a in
+            ("frame", "rest", "outg", "dmode", "dcol", "dpeak", "dtau", "dt0", "ctl")])
+        if not self._ctx:
+            raise RuntimeError("native strips: too many segments")
+
+    def set_bri(self, bri):
+        if bri is not None and bri[0] != self._bri_gen:
+            self._bri_gen = bri[0]
+            self._lib.sl_strips_bri(self._ctx, (ctypes.c_double * 256)(*bri[1]),
+                                    (ctypes.c_double * 3)(*bri[3]), (ctypes.c_int * 3)(*bri[4]))
+
+    def set_comet(self, gen, comet, period):
+        if comet is not None and gen != self._comet_gen:
+            self._comet_gen = gen
+            k = STRIP_MAX_SEGS + 1
+            grad, fall = list(comet[1])[:k * 3], list(comet[2])[:k]
+            self._lib.sl_strips_comet(self._ctx, comet[0], (ctypes.c_double * (k * 3))(*grad),
+                                      (ctypes.c_double * k)(*fall), period)
+
+    def colors(self, slot, n, now, dt):
+        self._lib.sl_strips_colors(self._ctx, slot, n, now, dt, self._out)
+        return ctypes.string_at(self._out, n * 3)
+
+    def flash(self, slot, colors, blend, cap, tint):
+        w, r, g, b = tint if tint is not None else (0.0, 0.0, 0.0, 0.0)
+        self._lib.sl_strips_flash(self._ctx, slot, len(colors) // 3, colors, blend,
+                                  -1.0 if cap is None else cap, w, r, g, b, self._out)
+        return ctypes.string_at(self._out, len(colors))
+
+    def packet(self, colors):
+        n = self._lib.sl_strips_packet(colors, len(colors) // 3, self._pkt, len(self._pkt))
+        return self._pkt.raw[:n]
+
+    def forget(self, slot):
+        self._lib.sl_strips_forget(self._ctx, slot)
+
+    def close(self):
+        if self._ctx:
+            self._lib.sl_strips_free(self._ctx)
+            self._ctx = None
+
+
 # ── The worker process ───────────────────────────────────────────────────────────
 # Control channel is this process's STDIN, carrying newline-delimited JSON, and that choice
 # does three jobs at once that previously needed three mechanisms:
@@ -1340,6 +1444,13 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
         pass
     bus = StripBus(bus_path)
     drv = StripDriver()
+    nat = None                           # the C++ maths; None = everything below runs in Python
+    try:
+        lib = native_lib()
+        if lib is not None:
+            nat = NativeStrips(bus, lib)
+    except Exception as e:
+        _worker_log(log_path, "strip worker %d: C++ maths not used: %r" % (wid, e))
     cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set(),
            # Wire rate, pushed from the parent (SceneEngine.strip_flush_hz). Defaulted
            # here so a worker that somehow ticks before its first config still streams at
@@ -1384,12 +1495,39 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 fresh = bus.read_comet()
                 if fresh is not None:
                     comet_gen, comet, comet_period = fresh[0], fresh[1:4], fresh[4]
+            if nat is not None:
+                nat.set_bri(bri)
+                nat.set_comet(comet_gen, comet, comet_period)
             sent = 0
             for ip, slot in cfg["ips"].items():
                 if slot % n_workers != wid or ip in cfg["suppress"]:
                     continue
                 n = bus.segn[slot]
                 if n <= 0:
+                    continue
+                if nat is not None:
+                    # The same steps as below, in C++ (see NativeStrips).
+                    colors = nat.colors(slot, n, now, dt)
+                    off_idx = cfg["disabled"].get(ip)
+                    if off_idx:
+                        ba = bytearray(colors)
+                        for k in off_idx:
+                            if 0 <= k < n:
+                                ba[k * 3:k * 3 + 3] = b"\0\0\0"
+                        colors = bytes(ba)
+                    delay = cfg["delay"].get(ip, 0.0)
+                    if delay > 0:
+                        dq = delay_hist.setdefault(ip, deque())
+                        dq.append((now, colors))
+                        colors = None
+                        while dq and dq[0][0] <= now - delay:
+                            colors = dq.popleft()[1]
+                        while len(dq) > 200:
+                            dq.popleft()
+                    else:
+                        delay_hist.pop(ip, None)
+                    if colors is not None:
+                        sent += drv.frame_native(nat, ip, slot, colors, force=forced)
                     continue
                 target = bus.read(slot, n)
                 # Lever B: segments carrying a recipe are evaluated HERE, on this worker's own
@@ -1470,9 +1608,13 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             for slot in forget:
                 wire.pop(slot, None)
                 dim_snap.pop(slot, None)
+                if nat is not None:
+                    nat.forget(slot)
         except Exception as e:
             _worker_log(log_path, "strip worker %d config error: %r" % (wid, e))
 
+    if nat is not None:
+        nat.close()
     bus.close()
 
 

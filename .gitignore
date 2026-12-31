@@ -40,3 +40,5 @@ telemetry/
 /scripts/router_syslog.py
 /systemd/router-syslog.service
 /init.d/
+# C++ built for one machine: native/build.py makes it
+/native/build/
