@@ -1010,13 +1010,14 @@ class HeadMotion:
     @classmethod
     def _squeeze(cls, a, b, lo, hi):
         """pan -> pan: a scene sweeping [a, b] fitted inside the limits [lo, hi]. Inside already:
-        unchanged. Otherwise scaled (same timing, smaller swing) onto the part of [a, b] that is
+        unchanged, though still held at the limits (Everywhere's next zone or Checkers' next hop can
+        wander past what was measured). Otherwise scaled (same timing, smaller swing) onto the part of [a, b] that is
         inside, so it still reaches the limit it crossed; a scene mostly outside uses the whole
         [lo, hi]. Always clamped to [lo, hi] at the end."""
         def clamp(p):
             return max(lo, min(hi, p))
         if a >= lo and b <= hi:
-            return lambda p: p
+            return clamp
         t0, t1 = max(a, lo), min(b, hi)
         if t1 - t0 < cls.LIMIT_MIN_W:
             t0, t1 = lo, hi

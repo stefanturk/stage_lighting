@@ -266,5 +266,12 @@ for _name, _want in (("limit_l", (100.0, 90.0)), ("audience", (10.0, 30.0))):
     _r = _hm._override(7, 1, "ocean")
     check("pointing %s -> %s" % (_name, _want), _r is not None and tuple(_r[0]) == _want, _r)
 
+# A move that was measured inside the limits can still wander past them later (Everywhere's next zone,
+# Checkers' next hop): it must stop at the limit, not at the wall behind it (2026-12-30).
+_sq = sl.HeadMotion._squeeze(-60.0, 10.0, -100.0, 20.0)
+check("inside the limits: unchanged", near(_sq(-60.0), -60.0) and near(_sq(5.0), 5.0))
+check("wandering past what was measured: held at the limit", near(_sq(55.0), 20.0) and near(_sq(-130.0), -100.0),
+      "%s %s" % (_sq(55.0), _sq(-130.0)))
+
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)
