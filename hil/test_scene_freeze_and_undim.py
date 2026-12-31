@@ -56,6 +56,7 @@ class _SlotEng(object):
     Device 0 is a 4-segment continuous strip; slots 0-3 are its segments (seg is 1-based, so
     seg 0 would be a flood and would delegate to _set_light instead)."""
     _set_slot = sl.SceneEngine._set_slot
+    PAINT_FAST = False                    # the write step below is a stand-in, so take the full path (test_paint_fast_parity.py: same result)
     _bri_apply = sl.SceneEngine._bri_apply
     _dark_rest_rgb = sl.SceneEngine._dark_rest_rgb
     _rest_rgb = sl.SceneEngine._rest_rgb

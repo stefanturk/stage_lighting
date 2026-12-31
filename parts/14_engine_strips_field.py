@@ -1848,9 +1848,21 @@ class _EngineStripsFieldMixin:
         color EXACTLY (bypasses the brightness window) — the location rest floor is authored raw,
         same as _set_raw does for bulbs; only strip segments honor it (floods go through _set_raw)."""
         my_gen = getattr(self._tls, 'gen', -1)
+        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
+        # The ordinary case first: the current scene painting a strip segment with no hold, rollout,
+        # wash, entry gate or handoff about. Every check below is then a no-op, see _paint_seg_plain.
+        if (seg != 0 and self.PAINT_FAST and my_gen == self._gen and my_gen != self._outgoing_gen
+                and not force and not raw and self.real
+                and self._entry_gate is None and self._color_wash is None
+                and not (self._highlight or self._highlight_fade or self._highlight_segs
+                         or self._strip_roll or self._dim_off_ips)):
+            t0 = self._reveal_claimed_at.get(slot) if my_gen == self._handoff_gen else 0.0
+            now = time.monotonic()
+            if t0 is not None and (t0 == 0.0 or now - t0 >= self._blend_s()):
+                self._paint_seg_plain(slot, dev, seg, r, g, b, on, now)
+                return
         if self._stale_writer(my_gen):
             return          # a superseded scene's frame — see _stale_writer
-        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
         # Strip-segment gate exemption (see SCENE_ROLLOUT's gate_strips / _gateable_slots): most
         # scenes' strip animation is independent/continuous by design and was never meant to wait
         # for the bulb-side reveal cascade to reach it — gating it anyway produced the 2026-08-26
@@ -1986,6 +1998,83 @@ class _EngineStripsFieldMixin:
                 rr, rg, rb, ron, rrest = self._bri_apply(
                     r, g, b, on, strip="dmx" if is_dmx(ip) else dev not in self._bulb_string_indices)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron, resting=rrest)
+
+    PAINT_FAST = True       # False = every segment takes _set_slot's full path (same result, slower)
+
+    def _paint_seg_plain(self, slot, dev, seg, r, g, b, on, now):
+        """_set_slot for a strip segment when nothing but the scene has a say in it: the tail of
+        that function with its no-op steps left out and _bri_apply's lit case written in line.
+        On long strips this runs hundreds of times a frame and is most of a scene's cost.
+
+        It must leave EVERYTHING as the full path would: hil/test_paint_fast_parity.py runs both
+        side by side. A change to _set_slot, _bri_apply or _strip_write_seg belongs here too."""
+        ip = self.light_map[dev] if dev < len(self.light_map) else None
+        if ip is None:
+            return
+        key = (ip, seg)
+        if self._strip_seg_outgoing:
+            self._strip_seg_outgoing.discard(key)
+        if self._bus_outg_last.get(key) is not False:
+            self._bus_outgoing(ip, seg, False)
+        if seg == 1:
+            self.virtual.set_light(dev, r, g, b, on)
+        self._last_frame_t = now
+        self._strip_raw_buf[slot] = (r, g, b, on)
+        rest, scene = False, self.current
+        plain = not is_dmx(ip) and dev not in self._bulb_string_indices
+        v = -1.0
+        if on and plain and scene != 'off' and scene != 'hollywood':
+            hit = self._bri_tbl.get(True)
+            if hit is not None and hit[0] == (self.bri_min_strip, self.bri_max_strip):
+                hi = r if r >= g else g
+                lo = g if r >= g else r
+                if b > hi:
+                    hi = b
+                elif b < lo:
+                    lo = b
+                if hi - lo > 2:
+                    v = hit[1][hi]
+        if v >= 0.0:
+            k = (v * 255.0) / hi
+            r, g, b = int(r * k), int(g * k), int(b * k)
+        elif not on and scene not in self.DARK_REST_SCENES and scene != 'off' and scene != 'hollywood':
+            r = g = b = 0           # a gap stays black
+        else:                       # a resting or grey one, a wired light, or the table needs building
+            r, g, b, on, rest = self._bri_apply(r, g, b, on, strip="dmx" if is_dmx(ip) else plain)
+        # _strip_write_seg, in line. Reading without the lock is fine for "already showing exactly
+        # this": nothing is written then. A write takes the lock and looks the buffers up again.
+        n = self._strip_n.get(ip, 1)
+        if seg > n:
+            return
+        col, i = (r, g, b) if on else (0, 0, 0), seg - 1
+        _PHASE["seg_offered"] += 1
+        buf, rbuf = self._strip_buf.get(ip), self._strip_rest_buf.get(ip)
+        if buf is None or rbuf is None or len(buf) != n or len(rbuf) != n:
+            _PHASE["seg_offered"] -= 1
+            self._strip_write_seg(ip, seg, r, g, b, on, resting=rest)       # it builds them
+            return
+        if buf[i] == col and rbuf[i] == rest:
+            _PHASE["seg_skipped"] += 1
+            return
+        with self._strip_lock:
+            buf, rbuf = self._strip_buf.get(ip), self._strip_rest_buf.get(ip)
+            same = buf is not None and rbuf is not None and len(buf) == n and len(rbuf) == n
+            if same:
+                buf[i] = col
+                rbuf[i] = rest
+        if not same:                # resized or swapped since the look above: start over on the full path
+            _PHASE["seg_offered"] -= 1
+            self._strip_write_seg(ip, seg, r, g, b, on, resting=rest)
+            return
+        bus = self._strip_bus
+        at = bus.slot_of.get(ip) if bus is not None else None
+        if at is not None and seg <= STRIP_MAX_SEGS:
+            o = (at * STRIP_MAX_SEGS + i) * 3
+            bus.frame[o:o + 3] = col
+        else:
+            self._bus_write_seg(ip, seg, col, n)
+        if self._bus_rest_last.get(key) != rest:
+            self._bus_write_rest(ip, seg, rest)
 
     def _slot_last_color(self, slot):
         """What this slot is showing RIGHT NOW, for the crossfade rollout's blend source —

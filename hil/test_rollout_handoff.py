@@ -109,6 +109,7 @@ def engine(clock, frames, scene, deadline_s=30.0):
     eng._highlight = set()
     eng._highlight_fade = {}
     eng._highlight_segs = set()
+    eng.PAINT_FAST = False                # the write step below is a stand-in, so take the full path (test_paint_fast_parity.py: same result)
     eng._strip_seg_outgoing = set()
     eng._bus_outg_last = {}
     eng._bulb_string_indices = set()
