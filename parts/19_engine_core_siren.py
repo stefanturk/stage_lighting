@@ -283,6 +283,7 @@ class _EngineCoreSirenMixin:
         # than on Ultra (2-3), 2026-12-08 ("launch more when on slow than on ultra")
         LAUNCHES = (0.55 / 12.0, 0.55 / 9.0, 0.55 / 6.0, 0.55 / 4.5)   # 3x denser, 2026-12-08 ("stagewide ripple too rare")
         DONE = 3.5 * DECAY * HEAD_HOLD           # a swivel's ripple is over (faded to ~3%) after this
+        OLD = 1e-9 - DECAY * math.log(0.02)      # any ripple older than this is below 0.02, i.e. off
         lock = {}                    # swivel unit -> the ripple that reached it first, till it's done
         units = self._hold_units()
         bands = self._row_bands(units)
@@ -324,6 +325,12 @@ class _EngineCoreSirenMixin:
                 q = rowq.get(i, 0.0)
                 hold = HEAD_HOLD if is_head[i] else 1.0
                 head = is_head[i]
+                arrivals = []           # (ripple, how long ago it reached this light, in its own ripples)
+                if not head:
+                    for kk in range(k, k - NLIVE, -1):
+                        way = (kk // RUN) % 2 * 2 + kk % 2 if vertical else kk % 2
+                        base = (x, 1.0 - x, 1.0 - q, q)[way]
+                        arrivals.append((kk, (beats - kk * period - base * stage) / cross))
                 for s_, u in zip(sl, us[i]):
                     def eval_kk(kk):
                         """(level, s, way) of ripple kk at this light, or None before it arrives."""
@@ -362,10 +369,26 @@ class _EngineCoreSirenMixin:
                             bhue = hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, got[1]))
                             bprog = (got[1] + ATTACK) * cross / SWEEP_BEATS
                     else:
-                        for kk in range(k, k - NLIVE, -1):
-                            got = eval_kk(kk)
-                            if got is not None and got[0] > best:
-                                best, bhue = got[0], hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, got[1]))
+                        # eval_kk written out, for the ripples that can still win: a ripple is never
+                        # brighter than exp(-age), so one older than `old` cannot beat `best`
+                        # (or the 0.02 below which the light is off anyway). Runs per strip segment.
+                        off, old, win = (SPREAD * u if rope else 0.0), OLD, None
+                        for kk, arr in arrivals:
+                            sg = arr - off
+                            if sg < -ATTACK or sg > old:
+                                continue
+                            if sg < 0.0:
+                                lv = self._smooth(1.0 + sg / ATTACK)
+                            else:
+                                dim = DIM * max(0.0, 1.0 - sg / (DARK_BY * LAMBDA))
+                                lv = (dim + (1.0 - dim) * (0.5 + 0.5 * math.cos(2 * math.pi * sg / LAMBDA))) \
+                                    * math.exp(-sg / DECAY)
+                            if lv > best:
+                                best, win = lv, (kk, sg)
+                                if best > 0.02:
+                                    old = 1e-9 - DECAY * math.log(best)
+                        if win is not None and best > 0.02:
+                            bhue = hue_add(h, HUE_STEP * win[0] + 0.04 * max(0.0, win[1]))
                     # (all but gone = off, so a beat flash can't light it: see Jellyfish)
                     paint[s_] = self._hue_rgb(bhue, sat, best) if best > 0.02 else None
                 if i in head_start:

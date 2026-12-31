@@ -398,7 +398,17 @@ class _EngineHbPulseMixin:
             prev_t = now_t
             step_i = int(pos)   # the glide's fraction is per slot below (its pattern is scaled)
 
+            memo = {}       # this frame's answers: hundreds of slots ask for the same few dozen
+
             def cell_rgb(bright, w, si):
+                if washing:                 # h, s, v differ slot by slot
+                    return cell_rgb_now(bright, w, si)
+                hit = memo.get((bright, w, si))
+                if hit is None:
+                    hit = memo[(bright, w, si)] = cell_rgb_now(bright, w, si)
+                return hit
+
+            def cell_rgb_now(bright, w, si):
                 if bright:
                     accent = w > 0.5 and si % edge_every_nth == 0
                     hh = hue_add(h, edge_hue_ofs) if accent else h % 1.0
@@ -418,6 +428,14 @@ class _EngineHbPulseMixin:
                 return colorsys.hsv_to_rgb(hh, s, vv)
 
             def group_blend(d, w, si):
+                if washing:
+                    return group_blend_now(d, w, si)
+                hit = memo.get((d, w, si, 0))
+                if hit is None:
+                    hit = memo[(d, w, si, 0)] = group_blend_now(d, w, si)
+                return hit
+
+            def group_blend_now(d, w, si):
                 nonlocal d_lo
                 if d < d_lo:
                     d_lo = d
