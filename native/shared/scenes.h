@@ -14,6 +14,22 @@ namespace scenes {
 #endif
 constexpr int MAX_LIGHTS = PLUG_MAX_LIGHTS;      // places on the map, empty ones included (the plug drives at most 32 lights)
 
+// ---- Numbers ----
+// `real` is what every light's own sums use. On the plug (or with -DPLUG_SINGLE) that is float: its chip does float in hardware and double in software,
+// about 12 times slower. Everything else (the Mac tests, Stage Lighting) uses double, so it can match Python to the last bit.
+// Clocks and phases that keep adding up stay `double` everywhere: a float clock loses a scene's place in the music within the hour.
+// A frame works out its phase in double, wraps it (turns()), and only then hands it to the lights as `real`.
+#if defined(ESP_PLATFORM) && !defined(PLUG_DOUBLE) && !defined(PLUG_SINGLE)
+#define PLUG_SINGLE                    // -DPLUG_DOUBLE: only to time the difference (env bench_double)
+#endif
+#ifdef PLUG_SINGLE
+typedef float real;
+#else
+typedef double real;
+#endif
+constexpr real operator""_r(long double v) { return (real)v; }
+constexpr real operator""_r(unsigned long long v) { return (real)v; }
+
 struct Rgb { uint8_t r, g, b; };
 
 // ---- The stage: where every place on the map is ----
@@ -27,7 +43,7 @@ struct Stage {
   int  x[MAX_LIGHTS], y[MAX_LIGHTS];
   bool live[MAX_LIGHTS];
   int  live_ix[MAX_LIGHTS];              // the live places, in map order
-  double ux[MAX_LIGHTS];                 // 0..1 left to right over the live columns
+  real ux[MAX_LIGHTS];                   // 0..1 left to right over the live columns
   int  band[MAX_LIGHTS];                 // which row, counting only rows that have a light
   int  nbands = 1, front_band = 0;
   int  core[MAX_LIGHTS];                 // Core: 0 = the middle, 1.. = how far outside it
@@ -48,7 +64,7 @@ Rgb dim_step(DimState &st, double dt, double beat_s, int speed, int r, int g, in
 // ---- Ocean ----
 struct OceanState {
   double wave_t = 0.0, hue_t = 0.0, dark_t = 0.0;
-  double v_ema[MAX_LIGHTS];
+  real   v_ema[MAX_LIGHTS];
   bool   v_init[MAX_LIGHTS];
   OceanState() { for (int i = 0; i < MAX_LIGHTS; i++) { v_ema[i] = 0; v_init[i] = false; } }
 };
@@ -77,7 +93,7 @@ struct DiscoState {
   int pos = 0;
   int order[MAX_LIGHTS];
   int n_order = 0;
-  double hue[MAX_LIGHTS];
+  real hue[MAX_LIGHTS];
   bool has[MAX_LIGHTS];
   double t0[MAX_LIGHTS];
   bool init = false;
@@ -108,7 +124,7 @@ struct HeartbeatState {
   bool init = false; int n = 0; double t = 0.0; long cur_bi = -1; uint32_t rng = 0x68E31DA4u;
   int n_pairs = 0, pa[MAX_LIGHTS], pb[MAX_LIGHTS], order[MAX_LIGHTS], pos = 0, stage = 0, sizes[3] = {0, 0, 0};
   bool prev[MAX_LIGHTS], in_cluster[MAX_LIGHTS], has_hsv[MAX_LIGHTS];
-  double hue_unit[MAX_LIGHTS], uh[MAX_LIGHTS], us[MAX_LIGHTS], uv[MAX_LIGHTS], fire_t[MAX_LIGHTS];
+  real hue_unit[MAX_LIGHTS], uh[MAX_LIGHTS], us[MAX_LIGHTS], uv[MAX_LIGHTS]; double fire_t[MAX_LIGHTS];
 };
 void heartbeat_step(HeartbeatState &st, double dt, double beat_s, int speed, double drift, int r, int g, int b, const Stage &sg, Rgb *out);
 // Split: the colour wipes along the row and back; behind it sits the faded complement, which brightens for 4 beats after the wipe leaves.
