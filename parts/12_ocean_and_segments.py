@@ -208,8 +208,10 @@ def cold_u(h):
     return h
 
 
-def hue_add(h, d):
+def hue_add(h, d, _plain=WARM_WHEEL == ((0.0, 0.0), (1.0, 1.0))):
     """Hue h stepped by d around the warm wheel (see WARM_WHEEL)."""
+    if _plain:                      # the wheel is a plain one: same answer without the two table walks (once a light, every frame)
+        return (h % 1.0 + d) % 1.0
     if d == 0:
         return h % 1.0
     return warm_hue(cold_u(h) + d)
