@@ -193,6 +193,16 @@ dd._found["10.0.0.5"] = {"ip": "10.0.0.5", "port": 6454, "name": "DMX-plug-1", "
 check("discovery: a plug unheard for plug_lost_s drops off", dd.plugs_found() == [])
 check("ArtPollReply with a zero IP falls back to the sender",
       D.parse_poll_reply(reply("0.0.0.0", 6454, "DMX-plug-9"), ("192.168.8.77", 6454))["ip"] == "192.168.8.77")
+rp = bytearray(reply("10.0.0.9", 6454, "DMX-plug-9").ljust(239, b"\0"))
+rp[108:172] = b"#0001 [00AF] ok rssi=-61 who=other art=1200 lost=30".ljust(64, b"\0")
+pr = D.parse_poll_reply(bytes(rp), ("10.0.0.9", 6454))
+check("the plug's report is read: signal, who drives it, frames", (pr.get("rssi"), pr.get("who"), pr.get("art"), pr.get("lost")) == (-61, "other", 1200, 30), str(pr))
+rp[108:172] = b"#0001 [00AF] ok art=1200 usb=0".ljust(64, b"\0")
+check("an older plug's report has no signal and no driver", not {"rssi", "who", "lost"} & set(D.parse_poll_reply(bytes(rp), ("10.0.0.9", 6454))))
+check("lost frames between two replies", D.link_loss({"art": 1000, "lost": 10}, {"art": 1190, "lost": 20}) == 5.0)
+check("no loss figure after a restart, with nobody sending, or from an older plug",
+      [D.link_loss(a, b) for a, b in (({"art": 1000, "lost": 10}, {"art": 50, "lost": 0}), ({"art": 5, "lost": 0}, {"art": 5, "lost": 0}),
+                                      ({}, {"art": 900, "lost": 1}))] == [None] * 3)
 check("a short or wrong packet is ignored", D.parse_poll_reply(b"Art-Net\0\x00\x50" + bytes(20), ("1.1.1.1", 1)) is None)
 D.ARTNET_PORT = 6454
 

@@ -12874,6 +12874,12 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       }
       else if (d.state === 'starting') { t.dot = 'warn'; t.main = 'starting'; t.sub = pars; }
       else if (d.hz < 20) { t.dot = 'warn'; t.sub = 'slow, may flicker · ' + Math.round(d.hz) + '/s'; }
+      else {
+        // A wireless plug tells us how it hears us. Say so only when something is wrong. Signal alone proves nothing (-75 dBm lost no frames), so only loss warns; 5 % is a guess.
+        const l = (d.links || []).find(p => p.who === 'other'), w = (d.links || []).find(p => p.loss > 5);
+        if (l) { t.dot = 'warn'; t.main = 'plug is taken'; t.sub = 'another program drives ' + l.name; }
+        else if (w) { t.dot = 'warn'; t.main = 'weak plug Wi-Fi'; t.sub = w.name + ' · ' + w.loss + ' % lost · ' + w.rssi + ' dBm'; }
+      }
       tiles.push(t);
     }
     // Display order. BRIDGE isn't in the list, so it goes last.

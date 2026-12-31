@@ -1196,6 +1196,9 @@ class DmxOutput:
                 "plugs": ([p["ip"] for p in self.plugs_found()]
                           if (self.backend == "artnet" or self.multi) and not self.plugs else list(self.plugs)),
                 "outputs": outs,
+                # what each wireless plug says about its own reception (no addresses: this is on /health)
+                "links": ([{k: p[k] for k in ("name", "rssi", "who", "loss")} for p in self.plugs_found()]
+                          if state != "sim" and (self.backend == "artnet" or self.multi) else []),
                 "wired": sum(1 for o in working if o["kind"] in ("wired", "plug-usb")),
                 "wireless": sum(1 for o in working if o["kind"] == "wireless"),
                 "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
@@ -1590,7 +1593,24 @@ class DmxOutput:
         port = data[14] | (data[15] << 8) or 6454
         def text(a, b):
             return data[a:b].split(b"\0", 1)[0].decode("ascii", "replace").strip()
-        return {"ip": ip, "port": port, "name": text(26, 44), "long": text(44, 108)}
+        out = {"ip": ip, "port": port, "name": text(26, 44), "long": text(44, 108)}
+        # The plug's own words about its link, in the reply's report field (from firmware 0.22.0):
+        # "... rssi=-48 who=you art=1234 lost=5". Another maker's node, or an older plug, has none.
+        for key, val in re.findall(r"\b(rssi|who|art|lost)=(-?\w+)", text(108, 172)):
+            if key == "who" or re.match(r"-?\d+$", val):
+                out[key] = val if key == "who" else int(val)
+        return out
+
+    @staticmethod
+    def link_loss(old, new):
+        """Percent of frames lost between two replies of one plug, None when they don't say."""
+        try:
+            got, lost = new["art"] - old["art"], new["lost"] - old["lost"]
+        except (KeyError, TypeError):
+            return None
+        if got < 0 or lost < 0 or got + lost < 40:      # it restarted, or nobody is sending
+            return None
+        return round(100.0 * lost / (got + lost), 1)
 
     def _poll_targets(self):
         out = []
@@ -1637,6 +1657,7 @@ class DmxOutput:
                     if r and r["name"].lower().startswith(self.plug_name.lower()):
                         with self._found_lock:
                             r["t"] = time.monotonic()
+                            r["loss"] = self.link_loss(self._found.get(r["ip"], {}), r)
                             self._found[r["ip"]] = r
         except Exception as exc:
             _diag_record("DMX", "plug discovery stopped: %s" % (exc,))
@@ -1653,7 +1674,8 @@ class DmxOutput:
         with self._found_lock:
             for ip in [k for k, v in self._found.items() if now - v["t"] > self.plug_lost_s]:
                 del self._found[ip]
-            return [dict(ip=v["ip"], port=v["port"], name=v["name"], long=v["long"], age_s=round(now - v["t"], 1))
+            return [dict(ip=v["ip"], port=v["port"], name=v["name"], long=v["long"], age_s=round(now - v["t"], 1),
+                         rssi=v.get("rssi"), who=v.get("who"), loss=v.get("loss"))
                     for v in sorted(self._found.values(), key=lambda v: v["ip"])]
 
     def _send_artnet(self, frame):
