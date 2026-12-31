@@ -1460,6 +1460,7 @@ class DmxOutput:
             self._close_plug()
 
     def _loop_body(self, dt, last, moving, hist, delayed, played):
+        due_t = last
         while not self._stop.is_set():
             _loop_cpu("dmx")
             now = time.monotonic()
@@ -1519,7 +1520,11 @@ class DmxOutput:
                 self.rate = (self.sent - n0) / (now - t0)
                 self._rate_mark = (now, self.sent)
             # a full serial frame takes ~23ms to drain, so wait out only what's left of the tick
-            self._stop.wait(max(0.002, dt - (time.monotonic() - now)))
+            # Sleep to a schedule, not for a full step: every wake-up is a little late (up to 7 ms on a Mac), and with
+            # `dt - elapsed` that lateness added up to 31 frames a second instead of 40 (measured 2026-12-30). More than
+            # a step behind = start afresh, never a burst to catch up.
+            due_t = max(due_t + dt, now)
+            self._stop.wait(max(0.002, due_t - time.monotonic()))
 
     def _strobe_masked(self, snap):
         """`snap` with every colour channel dark (see strobe_dark)."""

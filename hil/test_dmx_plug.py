@@ -79,7 +79,7 @@ out = D({"backend": "artnet", "count": 1, "plugs": ["127.0.0.1"] + (["127.0.0.2"
 out.set_rgb(out.par_start(0), 200, 100, 50)
 got = drain(la, 1.0)
 gotb = drain(lb, 0.2) if two else []
-check("Art-Net: about 40 packets a second", 30 <= len(got) <= 48, "%d in 1 s" % len(got))
+check("Art-Net: 40 packets a second", 37 <= len(got) <= 43, "%d in 1 s" % len(got))
 last = got[-1] if got else b""
 check("Art-Net: header and universe 0", last[:12] == b"Art-Net\x00\x00\x50\x00\x0e" and last[14:16] == b"\x00\x00")
 check("Art-Net: always the full 512 channels", len(last) == 18 + 512, str(len(last)))
