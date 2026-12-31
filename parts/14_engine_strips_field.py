@@ -1999,6 +1999,137 @@ class _EngineStripsFieldMixin:
                     r, g, b, on, strip="dmx" if is_dmx(ip) else dev not in self._bulb_string_indices)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron, resting=rrest)
 
+    def _paint_field(self, frame):
+        """Paint many slots at once: {slot: (r, g, b)}, None for a cell the scene turns off. The
+        same result as _set_slot for each, which is what happens whenever anything but the scene
+        has a say (a hold, rollout, wash, gate, handoff). Otherwise those checks are made once for
+        the frame and each strip's segments are windowed and written in one go, in C++ when
+        native/ is built. hil/test_paint_field_parity.py compares it with _set_slot."""
+        gen = getattr(self._tls, 'gen', -1)
+        # (a test listening in on _set_slot, or replacing it, must still see every light)
+        plain = (self.PAINT_FAST and getattr(self._set_slot, '__func__', None) is SceneEngine._set_slot
+                 and self._strip_indices and gen == self._gen and gen != self._outgoing_gen
+                 and self.real and self._entry_gate is None and self._color_wash is None
+                 and self.current != 'off' and self.current != 'hollywood'
+                 and not (self._highlight or self._highlight_fade or self._highlight_segs
+                          or self._strip_roll or self._dim_off_ips or self._strip_seg_outgoing))
+        if plain and gen == self._handoff_gen:
+            plain = (all(s in self._reveal_claimed_at for s in frame)
+                     and time.monotonic() - self._reveal_last_claim >= self._blend_s())
+        done = ()
+        if plain:
+            done = set()
+            for dev, order in self._strip_orders():
+                if self._paint_strip(frame, dev, order):
+                    done.update(order)
+        for slot, c in frame.items():
+            if slot not in done:
+                if c is None:
+                    self._set_slot(slot, 0, 0, 0, on=False)
+                else:
+                    self._set_slot(slot, c[0], c[1], c[2])
+
+    def _strip_orders(self):
+        """[(device, its slots in SEGMENT order)] for every device with segments 1..n. A flipped
+        strip's slots run the other way round, so slot order is not segment order."""
+        slots = self._slots
+        hit = self._strip_orders_hit
+        if hit is None or hit[0] is not slots or hit[1] != len(slots):
+            devs = {}
+            for slot, (dev, seg) in enumerate(slots):
+                if seg:
+                    devs.setdefault(dev, {})[seg] = slot
+            hit = self._strip_orders_hit = (slots, len(slots), [
+                (dev, [m[k] for k in sorted(m)]) for dev, m in devs.items() if sorted(m) == list(range(1, len(m) + 1))])
+        return hit[2]
+
+    def _paint_strip(self, frame, dev, order):
+        """_paint_field for one strip. False = not a plain case, nothing was touched."""
+        ip = self.light_map[dev] if dev < len(self.light_map) else None
+        n, bus = len(order), self._strip_bus
+        if (ip is None or is_dmx(ip) or dev in self._bulb_string_indices or self._strip_n.get(ip, 1) != n
+                or bus is None or n > STRIP_MAX_SEGS):
+            return False
+        at, buf, rbuf = bus.slot_of.get(ip), self._strip_buf.get(ip), self._strip_rest_buf.get(ip)
+        if at is None or buf is None or rbuf is None or len(buf) != n or len(rbuf) != n:
+            return False
+        keys = self._strip_keys.get(ip)
+        if keys is None or len(keys) != n:
+            keys = self._strip_keys[ip] = [(ip, s + 1) for s in range(n)]
+        if True in map(self._bus_outg_last.get, keys) or None in map(self._bus_outg_last.get, keys):
+            return False
+        try:
+            cols = [frame[s] for s in order]
+        except KeyError:
+            return False                            # the scene paints only part of this strip
+        gaps = None in cols
+        full = [c or (0, 0, 0) for c in cols] if gaps else cols
+        try:
+            raw = bytes(itertools.chain.from_iterable(full))
+        except (ValueError, TypeError):
+            return False                            # not whole numbers in 0..255: _set_slot's business
+        if len(raw) != n * 3:
+            return False
+        tbl = self._bri_new_v_table(True)[0]
+        if self._native_window is None:
+            self._native_window = sw.native_window() or False
+        if self._native_window:
+            out, dark = self._native_window(raw, n, tbl, self.live_color)
+        else:
+            out, dark = self._window_py(full, tbl)
+        new, rest = list(zip(out[0::3], out[1::3], out[2::3])), [False] * n
+        if gaps or dark:
+            cr, cg, cb, on, resting = self._bri_apply(0, 0, 0, False, strip=True)
+            gap = (int(cr), int(cg), int(cb)) if on else (0, 0, 0)
+            for i in range(n):
+                if cols[i] is None or (dark and dark[i]):
+                    new[i], rest[i] = gap, resting
+            out = bytes(itertools.chain.from_iterable(new))
+        c = cols[0]
+        self.virtual.set_light(dev, *((0, 0, 0, False) if c is None else (c[0], c[1], c[2], True)))
+        self._last_frame_t = time.monotonic()
+        self._strip_raw_buf.update(zip(order, [(0, 0, 0, False) if c is None else (c[0], c[1], c[2], True)
+                                               for c in cols]))
+        with self._strip_lock:
+            buf, rbuf = self._strip_buf.get(ip), self._strip_rest_buf.get(ip)
+            if buf is None or rbuf is None or len(buf) != n or len(rbuf) != n:
+                return False                        # resized since the look above
+            same = sum(map(operator.eq, buf, new)) if rbuf == rest else \
+                sum(1 for i in range(n) if buf[i] == new[i] and rbuf[i] == rest[i])
+            buf[:] = new
+            rbuf[:] = rest
+        _PHASE["seg_offered"] += n
+        _PHASE["seg_skipped"] += same
+        if same != n:
+            o = at * STRIP_MAX_SEGS * 3
+            bus.frame[o:o + n * 3] = out
+            if list(map(self._bus_rest_last.get, keys)) != rest:
+                for i in range(n):
+                    self._bus_write_rest(ip, i + 1, rest[i])
+        return True
+
+    def _window_py(self, cols, tbl):
+        """NativeWindow in Python: _bri_apply's lit case for a strip, over a list of colours."""
+        out, dark = [], None
+        for i, (r, g, b) in enumerate(cols):
+            m = max(r, g, b)
+            v = tbl[m]
+            if v < 0.0:
+                dark = dark or bytearray(len(cols))
+                dark[i] = 1
+                out += (0, 0, 0)
+                continue
+            if m - min(r, g, b) <= 2:
+                r, g, b = self.live_color
+                m = max(r, g, b)
+                if m <= 0:
+                    r = g = b = m = 255
+            k = (v * 255.0) / m
+            out += (int(r * k), int(g * k), int(b * k))
+        return bytes(out), dark
+
+    _strip_orders_hit = None
+    _native_window = None   # strip_worker.NativeWindow, or False when native/ is not built
     PAINT_FAST = True       # False = every segment takes _set_slot's full path (same result, slower)
 
     def _paint_seg_plain(self, slot, dev, seg, r, g, b, on, now):

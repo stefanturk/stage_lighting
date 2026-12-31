@@ -15,9 +15,10 @@ constexpr double REF_MIN = 0.05, ENTRY_FADE_S = 2.0, DIM_EASE_S = 0.15;      // 
 enum { COLOUR, SAW, REST, COMET };
 struct C3 { int r, g, b; };
 struct Slot { int n = 0; double cur[scenes::MAX_PIECES * 3]; bool has_snap = false; double snap_until = 0; int snap_n = 0; double snap[scenes::MAX_PIECES * 3]; };
-struct Ctx {
+struct Bri { double tbl[256], live[3]; };
+struct Ctx : Bri {
   int segs, nctl; const uint8_t *frame, *rest, *outg, *dmode, *dcol, *dpeak; const float *dtau; const double *dt0, *ctl;
-  double tbl[256], live[3]; C3 rest_col; bool has_bri = false;
+  C3 rest_col; bool has_bri = false;
   int tail = 0; bool has_comet = false; double grad[(scenes::MAX_PIECES + 1) * 3], fall[scenes::MAX_PIECES + 1], period = 0;
   Slot *slots; int nslots;
 };
@@ -29,7 +30,7 @@ double floordiv(double a, double b) {                // Python's a // b
   return f;
 }
 template <class T> T mx3(T a, T b, T c) { T m = a > b ? a : b; return c > m ? c : m; }
-C3 window(const Ctx &x, C3 c) {                      // _bri_lut_apply
+C3 window(const Bri &x, C3 c) {                      // _bri_lut_apply
   int m = mx3(c.r, c.g, c.b);
   const double v = x.tbl[m < 0 ? 0 : m > 255 ? 255 : m];
   if (v < 0) return C3{0, 0, 0};
@@ -62,7 +63,7 @@ int rnd(double v) { return (int)nearbyint(v); }      // halves to even, like Pyt
 }  // namespace
 
 extern "C" {
-int sl_native_version() { return 1; }                // strip_worker.NATIVE_VERSION: raise both when a call below changes
+int sl_native_version() { return 2; }                // strip_worker.NATIVE_VERSION: raise both when a call below changes
 void *sl_strips_new(int slots, int segs, int nctl, const uint8_t *frame, const uint8_t *rest, const uint8_t *outg, const uint8_t *dmode, const uint8_t *dcol,
                     const uint8_t *dpeak, const float *dtau, const double *dt0, const double *ctl) {
   if (segs > scenes::MAX_PIECES) return nullptr;
@@ -112,6 +113,15 @@ void sl_strips_flash(void *p, int slot, int n, const uint8_t *in, double blend, 
     const Rgb c = rest[i] ? Rgb{in[0], in[1], in[2]} : scenes::beat_flash_cap(Rgb{in[0], in[1], in[2]}, cap, blend, t);
     out[0] = c.r; out[1] = c.g; out[2] = c.b;
   }
+}
+// The main program's brightness window (_bri_apply, strip curve) over n colours. dark[i] = 1 where the piece goes dark; returns how many do.
+int sl_window(const uint8_t *in, int n, const double *tbl, const double *live, uint8_t *out, uint8_t *dark) {
+  Bri b; memcpy(b.tbl, tbl, sizeof b.tbl); memcpy(b.live, live, sizeof b.live); int k = 0;
+  for (int i = 0; i < n; i++, in += 3, out += 3) {
+    const C3 c = window(b, C3{in[0], in[1], in[2]}); out[0] = c.r; out[1] = c.g; out[2] = c.b;
+    k += dark[i] = b.tbl[mx3(in[0], in[1], in[2])] < 0;
+  }
+  return k;
 }
 // The whole message for one strip. Returns its length, 0 when it does not fit.
 int sl_strips_packet(const uint8_t *in, int n, char *out, int cap) {

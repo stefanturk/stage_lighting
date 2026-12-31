@@ -57,6 +57,7 @@ class _EngineCoreSirenMixin:
             return 0.0
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = self.scene_speeds.get('core', 1)
             wave_b = self.SPEED_BEATS[speed]
@@ -70,13 +71,13 @@ class _EngineCoreSirenMixin:
                 for s_, u in zip(sl, us[i]):
                     if d == 0:              # the core breathes gently with each wave
                         lv = 0.9 + 0.1 * swell(f - u * SEG_LAG)
-                        self._set_slot(s_, *self._hue_rgb(h, sat, lv))
+                        paint[s_] = self._hue_rgb(h, sat, lv)
                         continue
                     w = swell(f - CORE_STEP * (d - 1) - u * SEG_LAG)
                     # straight RGB through a pale middle: an exact opposite has no shorter way
                     # round the wheel, so a hue lerp could flip direction frame to frame
-                    self._set_slot(s_, *self._crossfade_rgb(outer, core, w,
-                                                             OUTER_LV + (1.0 - OUTER_LV) * w))
+                    paint[s_] = self._crossfade_rgb(outer, core, w, OUTER_LV + (1.0 - OUTER_LV) * w)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _ghosts_loop(self, r, g, b):
@@ -108,6 +109,7 @@ class _EngineCoreSirenMixin:
         t0 = last = time.monotonic()
         p1 = p2 = 0.0
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
             v = V[max(0, min(3, self.scene_speeds.get('ghosts', 1)))]
@@ -121,7 +123,8 @@ class _EngineCoreSirenMixin:
                 c = 0.5 + 0.5 * math.cos(2 * math.pi * (K2 * p + p2 * m))
                 k = (a * c) ** 2 if rope else a * c      # bulbs: wider, softer knots
                 lv = FLOOR + (1.0 - FLOOR) * k
-                self._set_slot(s_, *self._hue_rgb(hue_add(h, HUE_LEAN * (a - c)), sat, lv))
+                paint[s_] = self._hue_rgb(hue_add(h, HUE_LEAN * (a - c)), sat, lv)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _radar_loop(self, r, g, b):
@@ -155,6 +158,7 @@ class _EngineCoreSirenMixin:
         t0 = last = time.monotonic()
         rv = 0.0                     # turns so far, integrated so a tempo change can't jump it
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = max(0, min(3, self.scene_speeds.get('radar', 1)))
@@ -174,8 +178,8 @@ class _EngineCoreSirenMixin:
                     else:
                         w = 0.0
                     lv = max(BG + kick * math.exp(-fr / FRESH), w)
-                    self._set_slot(s_, *self._hue_rgb(hue_add(h, k * STEP),
-                                                      sat * (1.0 - WHITEN * w), lv))
+                    paint[s_] = self._hue_rgb(hue_add(h, k * STEP), sat * (1.0 - WHITEN * w), lv)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _jellyfish_loop(self, r, g, b):
@@ -212,6 +216,7 @@ class _EngineCoreSirenMixin:
         t0 = last = time.monotonic()
         rv = 0.0                     # passes so far, integrated so a tempo change can't jump it
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = max(0, min(3, self.scene_speeds.get('jellyfish', 1)))
@@ -236,16 +241,17 @@ class _EngineCoreSirenMixin:
                     if f >= COMET:
                         # The dark between comets: OFF, not a black that is on. That one rests at the bulbs' 5%
                         # floor, and Beat Light threw it to full while the lit ones barely changed (2026-12-28).
-                        self._set_slot(s_, 0, 0, 0, on=False)
+                        paint[s_] = None
                         continue
                     q = f / COMET
                     lv = self._smooth(f / ATTACK) * (1.0 - q) ** GLOW * fade_in
                     if lv < OUT:
-                        self._set_slot(s_, 0, 0, 0, on=False)
+                        paint[s_] = None
                         continue
                     white = wv * self._smooth(q * 1.4)
                     hue = hue_add(h, LEAN * math.sin(2 * math.pi * (rv * 0.5 - lag)))
-                    self._set_slot(s_, *self._hue_rgb(hue, sat * (1.0 - white), lv))
+                    paint[s_] = self._hue_rgb(hue, sat * (1.0 - white), lv)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _ripple_loop(self, r, g, b):
@@ -302,6 +308,7 @@ class _EngineCoreSirenMixin:
         RUN = 4                      # ripples in a row on one axis, then the other axis
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = max(0, min(3, self.scene_speeds.get('ripple', 1)))
             cross = self.SPEED_RIPPLE[speed]         # beats a light takes over its own animation
@@ -360,9 +367,10 @@ class _EngineCoreSirenMixin:
                             if got is not None and got[0] > best:
                                 best, bhue = got[0], hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, got[1]))
                     # (all but gone = off, so a beat flash can't light it: see Jellyfish)
-                    self._set_slot(s_, *self._hue_rgb(bhue, sat, best), on=best > 0.02)
+                    paint[s_] = self._hue_rgb(bhue, sat, best) if best > 0.02 else None
                 if i in head_start:
                     self._ripple_head[head_start[i]] = (max(0.0, min(1.0, bprog)), bway, best > 0.02)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):
@@ -396,6 +404,7 @@ class _EngineCoreSirenMixin:
             k = pm / float(max(ww[0], ww[1], ww[2], 1))
             return tuple(int(round(c + (w * k - c) * NORMIE_WHITE)) for c, w in zip(rgb, ww))
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = self.scene_speeds.get('normie', 1)
@@ -411,7 +420,8 @@ class _EngineCoreSirenMixin:
                     local = ph - row_of.get(i, 0) * NORMIE_ROW_LAG - u * SEG_LAG
                     swell = 0.5 - 0.5 * math.cos(2 * math.pi * local)
                     lv = REST + (1.0 - REST) * swell
-                    self._set_slot(s_, *_whiten(self._hue_rgb(hue_add(h, local * step), sat, lv), ww))
+                    paint[s_] = _whiten(self._hue_rgb(hue_add(h, local * step), sat, lv), ww)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod

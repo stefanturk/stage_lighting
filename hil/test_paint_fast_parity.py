@@ -34,13 +34,13 @@ class Eng(E):
         self.virtual = sl.VirtualDriver(len(IPS))
         self.real = types.SimpleNamespace(set_light=lambda *a, **k: self.lit.append(a))
         self.light_map = list(IPS)
-        self._slots = [(d, s + 1) for d, n in SEGS.items() for s in range(n)] + [(5, 0)]
+        self._slots = [(d, s) for d, n in SEGS.items() for s in (range(n, 0, -1) if d == 1 else range(1, n + 1))] + [(5, 0)]   # strip 1 is flipped
         self._slot_seg_pos = {i: s - 1 for i, (_, s) in enumerate(self._slots) if s}
         self._strip_n = {IPS[d]: n for d, n in SEGS.items() if IPS[d]}
         self._bulb_string_indices, self._strip_indices = {3}, set(SEGS)
         self._strip_lock = sl._WaitLock()
         self._strip_buf, self._strip_rest_buf, self._strip_raw_buf = {}, {}, {}
-        self._bus_outg_last, self._bus_rest_last, self._strip_seg_outgoing = {}, {}, set()
+        self._bus_outg_last, self._bus_rest_last, self._strip_seg_outgoing, self._strip_keys = {}, {}, set(), {}
         self._strip_bus = sw.StripBus(tempfile.mktemp(prefix="paint_"), create=True)
         self._strip_cfg_dirty = False
         self._tls = types.SimpleNamespace(gen=3)

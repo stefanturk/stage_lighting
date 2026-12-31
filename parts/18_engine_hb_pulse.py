@@ -131,6 +131,7 @@ class _EngineHbPulseMixin:
         dark_phase = random.random()
         prev_t = now0
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             speed = self.scene_speeds.get('aurora', 1)
             time_k = self.SPEED_AURORA[1] / max(1.0, self.SPEED_AURORA[speed])
             now = time.time()
@@ -156,7 +157,8 @@ class _EngineHbPulseMixin:
                 if dark_k > 0.0:
                     vv *= 1.0 - dark_k * (1.0 - DARK_FLOOR) * dark_at(slot, dark_phase)
                 rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
-                self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+                paint[slot] = (int(rr * 255), int(gg * 255), int(bb * 255))
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _mirror_loop(self, r, g, b):
@@ -225,6 +227,7 @@ class _EngineHbPulseMixin:
         phase = 0.0
         prev_t = time.time()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             speed = self.scene_speeds.get('mirror', 1)
             cycle_s = self.tap.beat_seconds * self.SPEED_MIRROR[speed]
             now = time.time()
@@ -261,7 +264,8 @@ class _EngineHbPulseMixin:
                         R = int(pr + (R - pr) * e)
                         G = int(pg + (G - pg) * e)
                         B = int(pb + (B - pb) * e)
-                self._set_slot(slot, R, G, B)
+                paint[slot] = (R, G, B)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _subdivide_loop(self, r, g, b):
@@ -366,6 +370,7 @@ class _EngineHbPulseMixin:
         pos = 0.0
         prev_t = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             speed = self.scene_speeds.get('subdivide', 1)
             beat_mult = self.SPEED_SUBDIVIDE[speed]
             edge_every_nth = EDGE_EVERY_NTH.get(speed, 3)
@@ -463,10 +468,11 @@ class _EngineHbPulseMixin:
                             R = int(pr + (R - pr) * e)
                             G = int(pg + (G - pg) * e)
                             B = int(pb + (B - pb) * e)
-                    self._set_slot(slot, R, G, B)
+                    paint[slot] = (R, G, B)
             if d_lo < (1 << 30):
                 d_lo_seen = d_lo
 
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt(period))
 
     def _heartbeat_loop(self, r, g, b):
@@ -613,6 +619,7 @@ class _EngineHbPulseMixin:
                               "sizes": stage_sizes(len(grp)), "prev": set()})
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             speed = self.scene_speeds.get('heartbeat', 1)
             beat_s = max(0.05, self.tap.beat_seconds)
             stride_s = beat_s * HEARTBEAT_STRIDE_BEATS[speed]
@@ -674,14 +681,14 @@ class _EngineHbPulseMixin:
                     for k, slot in enumerate(unit):
                         p = self._hb_pulse(k, n_u, el, travel)
                         x = floor_frac + (1.0 - floor_frac) * p
-                        self._set_slot(slot, int((bc[0] + (ac[0] - bc[0]) * p) * 255 * x),
+                        paint[slot] = (int((bc[0] + (ac[0] - bc[0]) * p) * 255 * x),
                                        int((bc[1] + (ac[1] - bc[1]) * p) * 255 * x),
                                        int((bc[2] + (ac[2] - bc[2]) * p) * 255 * x))
                     continue
                 if unit[0] not in cluster_set:
                     fr, fg, fb = bc[0] * 255 * floor_frac, bc[1] * 255 * floor_frac, bc[2] * 255 * floor_frac
                     for slot in unit:
-                        self._set_slot(slot, int(fr), int(fg), int(fb))
+                        paint[slot] = (int(fr), int(fg), int(fb))
                     continue
                 v_mix, c_mix = self._hb_envelope(el, decay_s)
                 # The colour: the unit's tint melting from the complement back to itself.
@@ -690,7 +697,8 @@ class _EngineHbPulseMixin:
                 cb = (bc[2] + (ac[2] - bc[2]) * c_mix) * 255
                 for slot in unit:
                     x = floor_frac + (1.0 - floor_frac) * v_mix
-                    self._set_slot(slot, int(cr * x), int(cg * x), int(cb * x))
+                    paint[slot] = (int(cr * x), int(cg * x), int(cb * x))
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
     # ── Row scenes (2026-10-17): Shift, Layers, Normie ────────────────────────
@@ -750,6 +758,7 @@ class _EngineHbPulseMixin:
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             speed = self.scene_speeds.get('shift', 1)
             step_s = max(0.1, self.tap.beat_seconds * self.SPEED_BEATS[speed] / 2.0)
             k, f = self._beat_index(step_s), self._beat_frac(step_s)
@@ -764,7 +773,8 @@ class _EngineHbPulseMixin:
                     a, b_ = PATTERN[(pl - kk) % 3], PATTERN[(pl - kk - 1) % 3]
                     ca, la = (full[0], DARK_LV) if a is None else (full[a], 1.0)
                     cb, lb = (full[0], DARK_LV) if b_ is None else (full[b_], 1.0)
-                    self._set_slot(s_, *self._crossfade_rgb(ca, cb, e, la + (lb - la) * e))
+                    paint[s_] = self._crossfade_rgb(ca, cb, e, la + (lb - la) * e)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
@@ -818,6 +828,7 @@ class _EngineHbPulseMixin:
         t0 = time.monotonic()
         wave_ph, last = 0.0, t0
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = self.scene_speeds.get('layers', 1)
@@ -836,7 +847,7 @@ class _EngineHbPulseMixin:
                 if len(sl) == 1:
                     w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
                     lv = FLOOR + (1.0 - FLOOR) * w
-                    self._set_slot(sl[0], *self._crossfade_rgb(old, new, self._smooth(into), lv))
+                    paint[sl[0]] = self._crossfade_rgb(old, new, self._smooth(into), lv)
                     continue
                 # the comet's head, from just past the outer end (1 + EDGE) to just past the
                 # inner end (-EDGE) across the fade; done (and gone) once into >= 1
@@ -845,12 +856,13 @@ class _EngineHbPulseMixin:
                     w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 + u * 0.6 - way * wave_ph))
                     lv = FLOOR + (1.0 - FLOOR) * w
                     if into >= 1.0:
-                        self._set_slot(s_, *self._crossfade_rgb(old, new, 1.0, lv))
+                        paint[s_] = self._crossfade_rgb(old, new, 1.0, lv)
                         continue
                     e = self._smooth((u - head) / (2.0 * EDGE) + 0.5)   # 1 behind the head
                     behind = u - head
                     if behind >= -EDGE:
                         lv = lv + (1.0 - lv) * math.exp(-max(0.0, behind) / TAIL) \
                             * self._smooth((behind + EDGE) / EDGE)
-                    self._set_slot(s_, *self._crossfade_rgb(old, new, e, lv))
+                    paint[s_] = self._crossfade_rgb(old, new, e, lv)
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())

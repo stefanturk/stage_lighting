@@ -1245,7 +1245,7 @@ def _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now):
 
 
 # ── The same maths in C++ (native/strips.cpp) ─────────────────────────────────────
-NATIVE_VERSION = 1
+NATIVE_VERSION = 2
 
 
 def native_lib():
@@ -1261,6 +1261,30 @@ def native_lib():
         return lib
     except (OSError, AttributeError):
         return None
+
+
+class NativeWindow:
+    """The strip brightness window over a whole strip at once, in C++ (sl_window). For the main
+    program's _paint_field; None from native_window() means it does the same in Python."""
+
+    def __init__(self, lib):
+        p = ctypes.c_void_p
+        lib.sl_window.argtypes = [ctypes.c_char_p, ctypes.c_int, p, p, p, p]
+        self._fn = lib.sl_window
+        self._tbl = self._tbl_c = None
+
+    def __call__(self, raw, n, tbl, live):
+        """raw: 3 bytes a segment. Returns (3 windowed bytes a segment, dark flags or None)."""
+        if tbl is not self._tbl:                # one list object per thumb position, see _bri_new_v_table
+            self._tbl_c, self._tbl = (ctypes.c_double * 256)(*tbl), tbl
+        out, dark = ctypes.create_string_buffer(n * 3), ctypes.create_string_buffer(n)
+        k = self._fn(raw, n, self._tbl_c, (ctypes.c_double * 3)(*live), out, dark)
+        return out.raw, (dark.raw if k else None)
+
+
+def native_window():
+    lib = native_lib()
+    return NativeWindow(lib) if lib is not None else None
 
 
 class NativeStrips:

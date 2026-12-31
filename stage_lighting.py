@@ -16,6 +16,7 @@ import errno
 import glob
 import hmac
 import ipaddress
+import itertools
 import json
 import math
 import multiprocessing

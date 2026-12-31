@@ -1194,6 +1194,7 @@ class _EngineBrightnessCrossfadeMixin:
         prev_t = time.time()
         glide = None   # (from_h, signed delta, t0) while a colour press glides the anchor
         while not self._tls.stop.is_set() and self._is_current():
+            paint = {}                      # slot -> colour, all painted at once below
             cw = self._color_wash
             if cw is not None and cw.get("remap"):
                 # The generic wash (_wash_remap) turns each not-yet-reached light back from the
@@ -1237,8 +1238,9 @@ class _EngineBrightnessCrossfadeMixin:
                 wave_pos = 0.0; wave_dir = 1.0
 
             for i in range(n):
-                self._set_slot(i, *frame_color(i, phase, wave_pos))
+                paint[i] = frame_color(i, phase, wave_pos)
 
+            self._paint_field(paint)
             self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
 
     def _faded_complement(self, base, value=0.40):

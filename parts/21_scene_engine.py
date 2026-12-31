@@ -1316,6 +1316,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # is ever suspected again — at 100x15 this becomes 1500 acquisitions per frame and the
         # answer could change.
         self._strip_lock = threading.Lock()
+        self._strip_keys = {}          # ip -> [(ip, seg), ...], see _paint_strip
         self._bus_outg_last = {}       # (ip, seg) -> last pushed outgoing flag; see _bus_outgoing
         self._bus_rest_last = {}       # (ip, seg) -> last pushed resting flag; see _bus_write_rest
         self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
