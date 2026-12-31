@@ -1,7 +1,7 @@
 // The strip worker's maths in C++: what colour each piece shows now, how it eases there, Beat Light's flash, and the packet.
 // The same arithmetic as strip_worker.py (_desc_target, _strip_worker_slew, _pulse_flash, StripDriver.frame), step for step, so the
 // bytes on the wire are identical: hil/test_native_strips.py compares them. The Python stays, and runs when this is not built.
-// shared/ is the DMX plug's own code (the dmx_wifi repo). Change it there, then run native/build.py --sync.
+// shared/ is also compiled into the DMX plug's firmware (the dmx_wifi repo).
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
