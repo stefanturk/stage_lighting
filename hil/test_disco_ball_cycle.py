@@ -110,9 +110,9 @@ try:
         base = s - 1
         r_ch, g_ch, b_ch, w_ch = (dmx.buf[base + int(off) - 1] for off in dmx.head["rgbw"])
         detail.append((ov, (r_ch, g_ch, b_ch, w_ch)))
-        ok_all = ok_all and ov is not None and len(ov) > 2 and ov[2] == want and w_ch == 0 \
+        ok_all = ok_all and ov is not None and len(ov) > 2 and ov[2] == want and w_ch == 255 \
             and max(r_ch, g_ch, b_ch) > 0
-    check("each swivel carries the same colour, white LED off", ok_all, detail)
+    check("each swivel carries the same colour, white LED on (since 2026-12-08)", ok_all, detail)
     cols = {dmx.head_override[s][2] for s in H if dmx.head_override.get(s)}
     check("both swivels share one colour", len(cols) == 1, cols)
 finally:
