@@ -1063,7 +1063,7 @@ class _EngineCoreSirenMixin:
         turn, since = 0, time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             dmx = _DMX[0]
-            heads, spots, devs = set(), [], []
+            heads, devs = set(), []
             for i, a in enumerate(self.light_map):
                 if not a:
                     continue
@@ -1073,7 +1073,6 @@ class _EngineCoreSirenMixin:
                         heads.update(self._dev_slot_list(i))
                 elif st is None or not (dmx.is_scorp(st) or dmx.is_fog(st)):    # (those are no spotlight)
                     devs.append(i)
-                    spots.append(self._grid_pos(i))
             if heads or not devs:
                 # The heads show the white LED alone (HeadMotion.WHITE_LED, user 2026-10-13).
                 for s_ in range(self._n_slots()):
@@ -1081,7 +1080,10 @@ class _EngineCoreSirenMixin:
                     self._set_slot(s_, v, v, v)
                 self._tls.stop.wait(0.5)
                 continue
-            tour = self._hollywood_tour(spots)
+            # A strip that is not "Lit when Dim" (Devices) stays dark and gets no turn (2026-12-31). With nothing else on
+            # the map they all take turns, or the stage would be black.
+            turns = [k for k, i in enumerate(devs) if self.light_map[i] not in self._dim_off_ips] or list(range(len(devs)))
+            tour = [turns[t] for t in self._hollywood_tour([self._grid_pos(devs[k]) for k in turns])]
             step = self.HOLLYWOOD_STEP_S[max(0, min(3, int(self.scene_speeds.get("hollywood", 1))))]
             now = time.monotonic()
             if now - since > 5.0 * step:        # (a long stall: carry on, don't race through the lights)

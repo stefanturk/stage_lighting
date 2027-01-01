@@ -2,7 +2,7 @@
 # sha1 04_dmx_driver.py ad6aeb5275f3
 # sha1 05_head_motion.py 88af46adb70c
 # sha1 17_engine_brightness_crossfade.py f7d4bd9e6f35
-# sha1 19_engine_core_siren.py 4df8209cf945
+# sha1 19_engine_core_siren.py 2d5cf9abb9f6
 # sha1 21_scene_engine.py a66988c93ee5
 case 2 0 260 1 0 0 0 280 1 1 0
 aims 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
