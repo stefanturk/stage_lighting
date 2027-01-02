@@ -2625,47 +2625,24 @@
       letter-spacing: 1px;
     }
 
-    /* ── Phone landscape: compact layout for short screens ─────────────────
-       With viewport=838, an iPhone in landscape renders at ~386px CSS height.
-       iPad landscape renders at ~1200px CSS height — not matched by this query. */
-    @media (max-height: 450px) {
-      /* Stage-map lights: ovals with a bit more body than before */
-      .light {
-        aspect-ratio: unset;
-        height: 20px;
-        max-height: 20px;
-      }
-      .light-num { font-size: 14px; }
+    /* ── Phones (and very wide, low windows): the compact board ─────────────
+       fitBoard (end of the script) sets body.compact and scales the result to the screen. The right
+       column is squeezed so it needs less height; the scene rows take all the height there is (--xh). */
+    body.compact { padding: 8px 12px; }
+    body.compact .light { aspect-ratio: unset; height: 20px; max-height: 20px; }
+    body.compact .light-num { font-size: 14px; }
+    body.compact .stage-map { min-height: 98px; }     /* 4 rows of 20 + 3 gaps of 6 */
+    body.compact .swatch { aspect-ratio: unset; height: 20px; }
+    body.compact .swatches { gap: 3px; }
+    body.compact .right-col { gap: 2px; }
+    body.fit:not(.admin-mode) .right-col { min-height: var(--rh, 0px); justify-content: space-between; }
+    body.compact .divider { margin: 0; }
+    body.compact #scenes .sb { padding: 2px; gap: 3px; }
+    body.compact #scenes .section-label { font-size: 6.5px; }
+    body.compact #scenes .sb-pair.col .mini-stage { display: none; }
 
-      /* Color swatches: compact landscape rectangles (shorter in Y to free bottom space) */
-      .swatch {
-        aspect-ratio: unset;
-        height: 20px;
-      }
-      .swatches { gap: 3px; }
-
-      /* Right-col: tighten the gaps between sections so the bottom Map/SNR/TAP row stays
-         on-screen (the dead space between the knobs/buttons was pushing it off). */
-      .right-col { gap: 2px; }
-      .divider { margin: 0; }
-
-      /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px). Same 80% row height
-         as the full-size grid above — rectangles, not squares. Five section pairs, same as the
-         full-size grid; see the note there. */
-      .scenes {
-        grid-template-columns: repeat(4, 82px);
-        grid-template-rows: repeat(5, 9px 37px);
-        grid-auto-rows: 37px;
-      }
-      .sb { padding: 3px 2px; font-size: 7px; gap: 2px; }
-      .sb .icon { font-size: 10px; }
-      .section-label { font-size: 5.5px; }
-      .sb-pair.col .mini-stage { display: none; }
-    }
-
-    /* On a computer the board is drawn at its iPad size and scaled to fill the window (fitBoard
-       at the end of the script), centred whichever way has room left over. The iPad never gets
-       .fit, so its layout is unchanged. */
+    /* On every screen the board is drawn at its iPad size and scaled to fill the screen (fitBoard
+       at the end of the script), centred whichever way has room left over. */
     body.fit { justify-content: center; }
     /* Any room the uniform scale leaves over is handed to the board itself (2026-12-06), so a
        16:9 window or full screen is filled instead of letterboxed: fitBoard sets --xw (extra width
@@ -2678,6 +2655,8 @@
        board's fixed tracks above must not apply to it (they made the rows overlap in the Mac window). */
     body.fit .favorites-grid { grid-template-columns: repeat(8, minmax(0, 90px));
                                grid-template-rows: none; grid-auto-rows: auto; }
+    body.compact #scenes { grid-template-rows: repeat(5, 9px calc(37px + var(--xh, 0px)));
+                           grid-auto-rows: calc(37px + var(--xh, 0px)); }
     body.fit .right-col { width: calc(420px + var(--rw, 0px)); }
 
     /* Devices as a full window like Favorites and Health (2026-11-19): Done sits in the pinned
@@ -13367,81 +13346,82 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   }
   pollLoop();
 
-  // ── Stay landscape on the iPad ───────────────────────────────────────
-  // "The whole app rotates 90 degrees if you rotate the ipad. I would prefer if this wasnt
-  // possible" (2026-10-18). The board is laid out for the iPad held sideways (838 wide, ~580
-  // tall). Safari has no rotation lock for a web page, so when the iPad is stood upright the
-  // page turns itself back: the viewport is narrowed to the landscape height, and <body>
-  // (position: fixed, the whole app; nothing scrolls) is laid out at landscape size and
-  // rotated by however far the iPad turned. Body being transformed also makes it the box the
-  // fixed windows (Map, Health, ...) fill, so they turn with it.
-  // window.orientation: the iPad's turn counter-clockwise in degrees (90, -90; 0/180 upright).
-  // The page keeps the last sideways turn so it stays fixed to the iPad whichever way it was
-  // held. Touch screens only. The direction is from the docs; not yet seen on the real iPad.
-  const LANDSCAPE_W = 838;
-  const _viewportMeta = document.querySelector('meta[name="viewport"]');
-  const _viewportBase = _viewportMeta.getAttribute('content');
-  let _lastSideways = 90;
-  function holdLandscape(angle) {
-    if (angle === undefined) {
-      if (!matchMedia('(pointer: coarse)').matches) return;
-      angle = typeof window.orientation === 'number' ? window.orientation
-        : (screen.orientation ? screen.orientation.angle : 90);
-    }
-    angle = ((angle % 360) + 540) % 360 - 180;       // -180..179: 270 -> -90
-    const b = document.body.style;
-    if (angle === 90 || angle === -90) {
-      _lastSideways = angle;
-      _viewportMeta.setAttribute('content', _viewportBase);
-      for (const k of ['width', 'height', 'right', 'bottom', 'transform', 'transformOrigin']) b[k] = '';
-      return;
-    }
-    const long = Math.max(screen.width, screen.height), short = Math.min(screen.width, screen.height);
-    const h = Math.round(LANDSCAPE_W * short / long);
-    _viewportMeta.setAttribute('content', _viewportBase.replace(/width=\d+/, 'width=' + h));
-    b.right = 'auto'; b.bottom = 'auto';
-    b.width = LANDSCAPE_W + 'px'; b.height = h + 'px';
-    b.transformOrigin = '0 0';
-    // CSS turns clockwise; the content turns with the iPad, (last sideways - now) degrees.
-    const turn = _lastSideways - angle;              // +-90 (or +-270 = -+90) from upright
-    const cw = ((turn % 360) + 360) % 360 === 90;
-    b.transform = cw ? `translateX(${h}px) rotate(90deg)`
-                     : `translateY(${LANDSCAPE_W}px) rotate(-90deg)`;
-  }
-  window.addEventListener('orientationchange', () => holdLandscape());
-  if (screen.orientation) screen.orientation.addEventListener('change', () => holdLandscape());
-  holdLandscape();
-
-  // ── Fill the window on a computer ────────────────────────────────────
-  // The board is laid out for the iPad (838 x 580). In the Mac app's window it used to sit small
-  // in the top-left, and a half-screen window cut off TAP and the right-hand buttons with no way
-  // to scroll to them (2026-11-19). On a mouse screen the whole page is now scaled to the window,
-  // up or down, the same way holdLandscape turns it on the iPad: body is sized in board pixels
-  // and transformed, so the fixed windows (Map, Health, ...) scale with it and taps still land
-  // where they are drawn. Touch screens are left exactly as they were.
+  // ── Fit any screen: phone, iPad, computer (2027-01-01) ───────────────
+  // One rule for all. The board is laid out for the iPad (838 wide, about 580 tall), then the whole
+  // page (<body>, position: fixed, nothing scrolls) is scaled to the screen, so the fixed windows
+  // (Map, Health, ...) scale with it and taps land where things are drawn. A phone, or a very wide
+  // and low window, gets body.compact: a flatter board, so that the letters stay readable.
+  // The height needed is MEASURED (the stage map grows with its rows), so nothing falls off the
+  // bottom when Safari's bars take their share; it follows every resize.
+  // Held upright, a touch screen shows the page turned sideways: "The whole app rotates 90 degrees
+  // if you rotate the ipad. I would prefer if this wasnt possible" (2026-10-18), and Safari has no
+  // rotation lock for a page. It stays the way it was last held.
+  // The viewport stays 838 wide whichever way the screen is held, so the width rules above hold.
   const BOARD_W = 838, BOARD_H = 580;
+  const _isTouch = matchMedia('(pointer: coarse)').matches;
+  const _isPhone = _isTouch && Math.min(screen.width, screen.height) < 500;
+  const _rightCol = document.querySelector('.right-col');
+  const _insets = document.createElement('div');      // the notch and the home bar, read back in px
+  _insets.style.cssText = 'position:absolute;visibility:hidden;width:0;height:0;' +
+    ['top', 'right', 'bottom', 'left'].map(k => `padding-${k}:env(safe-area-inset-${k},0px)`).join(';');
+  document.documentElement.appendChild(_insets);
+  let _lastSideways = 90, _rightH = 0;
+
   function fitBoard() {
-    if (matchMedia('(pointer: coarse)').matches) return;
-    const z = Math.min(window.innerWidth / BOARD_W, window.innerHeight / BOARD_H);
-    const b = document.body.style;
-    document.body.classList.add('fit');
-    b.right = 'auto'; b.bottom = 'auto';
-    b.width = (window.innerWidth / z) + 'px'; b.height = (window.innerHeight / z) + 'px';
-    b.transformOrigin = '0 0';
-    b.transform = `scale(${z})`;
-    // Spend the leftover on the board: width goes 60/40 to the scene columns and the right column,
-    // height to the scene rows (the board is 838 x 580 board-pixels at z = 1).
-    const ew = Math.max(0, window.innerWidth / z - BOARD_W), eh = Math.max(0, window.innerHeight / z - BOARD_H);
-    b.setProperty('--xw', (ew * 0.6 / 4) + 'px');
-    b.setProperty('--rw', (ew * 0.4) + 'px');
-    const ehUsed = Math.min(eh, 5 * 50);          // (rows never get taller than ~120 board-px: a tall, thin window centres the board instead)
-    b.setProperty('--xh', (ehUsed / 5) + 'px');
-    // A tall, thin window has height to spare: move the whole board down to the middle rather
-    // than centring each column on its own, which would put them out of line.
-    b.paddingTop = (12 + (eh - ehUsed) / 2) + 'px';
+    const a = document.activeElement;                 // Android's keyboard shrinks the window: wait for it to go
+    if (_isTouch && a && a.matches('input:not([type=range]):not([type=checkbox]), textarea')) return;
+    const c = getComputedStyle(_insets), px = k => parseFloat(c['padding' + k]) || 0;
+    // The home bar is thin and the board has its own margin there, so half of that one will do.
+    const x0 = px('Left'), y0 = px('Top'), vw = window.innerWidth - x0 - px('Right'), vh = window.innerHeight - y0 - px('Bottom') / 2;
+    const upright = _isTouch && window.innerHeight > window.innerWidth;
+    const W = upright ? vh : vw, H = upright ? vw : vh;
+    const body = document.body, b = body.style, compact = _isPhone || W / H > 2.05;
+    body.classList.add('fit');
+    body.classList.toggle('compact', compact);
+    b.right = 'auto'; b.bottom = 'auto'; b.transformOrigin = '0 0'; b.paddingTop = '';
+    const pad = compact ? 16 : 24;
+    let z = 1, ew = 0, eh = 0;
+    // A wider column can make the lights taller, so measure again with the width just given.
+    for (let i = 0; i < 4; i++) {
+      const need = Math.max(compact ? 0 : BOARD_H, (_rightH || 360) + pad);
+      z = Math.min(W / BOARD_W, H / need);
+      ew = Math.max(0, W / z - BOARD_W); eh = Math.max(0, H / z - (compact ? 284 : 504) - pad);   // what the scene rows need at least
+      b.width = (W / z) + 'px'; b.height = (H / z) + 'px';
+      // Width left over goes 60/40 to the scene columns and the right column, height to the scene rows.
+      b.setProperty('--xw', (ew * 0.6 / 4) + 'px');
+      b.setProperty('--rw', (ew * 0.4) + 'px');
+      if (body.classList.contains('admin-mode')) break;       // stretched there: keep the last measure
+      b.setProperty('--rh', '0px');
+      const h = _rightCol.offsetHeight;
+      if (h === _rightH) break;
+      _rightH = h;
+    }
+    const used = compact ? eh : Math.min(eh, 5 * 50);   // (rows never get taller than ~120 board-px: a tall, thin window centres the board instead)
+    b.setProperty('--xh', (used / 5) + 'px');
+    b.setProperty('--rh', ((compact ? 284 : 504) + used) + 'px');       // both columns end on the same line
+    if (!compact) b.paddingTop = (12 + (eh - used) / 2) + 'px';
+    if (!upright) { b.transform = `translate(${x0}px, ${y0}px) scale(${z})`; return; }
+    // window.orientation: the turn counter-clockwise in degrees (90, -90; 0/180 upright). CSS turns
+    // clockwise; the page turns with the screen, (last sideways - now) degrees.
+    const turn = ((_lastSideways - _screenTurn()) % 360 + 360) % 360;
+    b.transform = turn === 90 ? `translate(${x0 + H}px, ${y0}px) rotate(90deg) scale(${z})`
+                              : `translate(${x0}px, ${y0 + W}px) rotate(-90deg) scale(${z})`;
+  }
+  function _screenTurn() {
+    const t = typeof window.orientation === 'number' ? window.orientation : screen.orientation ? screen.orientation.angle : 0;
+    return ((t % 360) + 540) % 360 - 180;              // -180..179: 270 -> -90
+  }
+  function _turned() {
+    const t = _screenTurn();
+    if (t === 90 || t === -90) _lastSideways = t;
+    fitBoard(); setTimeout(fitBoard, 350);             // iOS reports the new size a moment late
   }
   window.addEventListener('resize', fitBoard);
-  fitBoard();
+  window.addEventListener('orientationchange', _turned);
+  if (screen.orientation) screen.orientation.addEventListener('change', _turned);
+  document.addEventListener('focusout', () => { if (_isTouch) setTimeout(fitBoard, 350); });
+  new ResizeObserver(() => fitBoard()).observe(_rightCol);   // more rows on the map, one more slider, ...
+  _turned();
 </script>
 </body>
 </html>
