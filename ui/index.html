@@ -1779,7 +1779,7 @@
     .mylights-panel label { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; color: #ddd; }
     .mylights-panel input { width: 20px; height: 20px; }
     .mylights-panel .ml-note { color: #8a9; font-size: 12px; margin-left: auto; }
-    .my-light.ml-hidden, .mylights-panel.hidden { display: none; }
+    .my-light.ml-hidden, #dmx-all-lasers-row.ml-hidden, .mylights-panel.hidden { display: none; }
     /* Quantity steppers: big - and + so a finger can hit them (the browser's own spinners are tiny). */
     .qty-step { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
     .qty-step .device-seg-input { width: 40px; -moz-appearance: textfield; appearance: textfield; }
@@ -9678,6 +9678,7 @@ var qrcode = function() {
     const hi = inp.max === '' ? 999 : parseInt(inp.max, 10);
     const v = Math.max(lo, Math.min(hi, (parseInt(inp.value, 10) || 0) + d));
     if (String(v) === inp.value) return;
+    inp.dispatchEvent(new Event('focusin', { bubbles: true }));      // so Undo knows what it was (watchWindowForUndo)
     inp.value = v;
     inp.dispatchEvent(new Event('change', { bubbles: true }));
   }
@@ -9865,7 +9866,7 @@ var qrcode = function() {
     const all = checkboxes.map(c => c.value);
     const selected = checkboxes.filter(c => c.checked).map(c => c.value);
     // Empty whitelist = all allowed
-    const whitelist = selected.length === all.length ? [] : selected;
+    const whitelist = selected.length === all.length ? [] : selected.length ? selected : ['none'];      // none ticked is not "all allowed"
     // Collect custom type names (blank = fall back to built-in default).
     const sku_names = {};
     for (const inp of document.querySelectorAll('#device-filter-modal .device-name-input')) {
