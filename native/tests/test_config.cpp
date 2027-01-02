@@ -93,7 +93,7 @@ int main() {
   { Config x = d; x.speeds[2] = 4; add("speed 4", x); }
   { Config x = d; x.speeds[7] = 4; add("speed 4 on the 8th scene", x); }
   { Config x = d; x.drifts[6] = 101; add("drift 101 on the 7th scene", x); }
-  { Config x = d; x.auto_len = 3; add("auto length 3", x); }
+  { Config x = d; x.auto_len = 5; add("auto length 5", x); }
   { Config x = d; x.auto_mask = 0x01; add("auto mask with only Dim", x); }
   { Config x = d; x.auto_mask = 0x00; add("auto mask empty", x); }
   { Config x = d; x.beat_ms = 100; add("beat 100", x); }

@@ -41,7 +41,7 @@ struct Config {
   uint16_t dim_delay_s = 2;       // 0..600; ~Stage Lighting's 1.7 s door to door
   uint8_t  auto_dim = 1;          // 0/1
   uint8_t  auto_scene = 1;        // 0/1: rotate through the scenes on a timer (see autoscene.h)
-  uint8_t  auto_len = 0;          // 0,1,2 = a new scene every 1x, 2x, 4x of 16 bars (like Stage Lighting's Scene length)
+  uint8_t  auto_len = 0;          // 0,1,2 = a new scene every 1x, 2x, 4x of 16 bars (like Stage Lighting's Scene length), 3 = whole song, 4 = mood
   // Beat Light (beatlight.h): a flash on the beat over any scene but Off, Dim and Strobe
   uint8_t  beat_light = 1;        // 0/1
   uint8_t  beat_style = 0;        // 0 soft, 1 med, 2 hard, 3 reverse

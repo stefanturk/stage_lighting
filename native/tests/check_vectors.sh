@@ -35,7 +35,7 @@ for l in head("map_vectors.txt") if os.path.exists(os.path.join(SC, "map_vectors
     p = l.split()
     if len(p) == 4 and p[1] == "sha1":
         recorded[("map_vectors.txt", p[2])] = (p[3], hashlib.sha1(raw(p[2])).hexdigest()[:12])
-for vf, l in [(v, l) for v in ("beat_vectors.txt", "look_vectors.txt", "tap_vectors.txt", "real_vectors.txt", "strip_vectors.txt", "head_vectors.txt", "fog_vectors.txt", "scorp_vectors.txt", "govee_vectors.txt", "hollywood_vectors.txt") for l in head(v)]:
+for vf, l in [(v, l) for v in ("beat_vectors.txt", "look_vectors.txt", "tap_vectors.txt", "real_vectors.txt", "strip_vectors.txt", "head_vectors.txt", "fog_vectors.txt", "scorp_vectors.txt", "govee_vectors.txt", "hollywood_vectors.txt", "mood_vectors.txt") for l in head(v)]:
     p = l.split()
     if len(p) == 4 and p[1] == "sha1":
         q = P(p[2]) if os.path.exists(P(p[2])) else os.path.join(SL, p[2])      # strip_worker.py sits next to parts/
@@ -74,6 +74,7 @@ SCENES = [
     ("Scorpions",    "scorp_vectors.txt", ["04_dmx_driver.py", "05_head_motion.py"]),
     ("Govee",        "govee_vectors.txt", ["06_govee.py", "strip_worker.py", O]),
     ("Hollywood",    "hollywood_vectors.txt", [S16, S17, S19]),   # with no swivels: whose turn it is; and the favorite presets
+    ("Mood",         "mood_vectors.txt", ["21f_mood_vibe.py"]),
     ("Fog",          "fog_vectors.txt",  ["04_dmx_driver.py", "21g_fog.py"]),
     ("Swivels",      "head_vectors.txt", ["04_dmx_driver.py", "05_head_motion.py", S17, S19, S21]),
 ]

@@ -46,11 +46,11 @@ uint32_t fog_press(const char *id) { uint32_t h = 2166136261u; for (; *id; id++)
 static uint8_t sum_of(const uint8_t *p) { uint8_t s = 0x5A; for (size_t i = 0; i < FOG_BLOB_SIZE - 1; i++) s = (uint8_t)((s << 1 | s >> 7) ^ p[i]); return s; }
 void fog_encode(const FogConfig &c, uint8_t *o) {
   const int w = (int)nearbyint(c.wait_min * 100), p = (int)nearbyint(c.puff_s * 100);
-  memset(o, 0, FOG_BLOB_SIZE); o[0] = 'F'; o[1] = 1; o[2] = w & 255; o[3] = w >> 8; o[4] = p & 255; o[5] = p >> 8; o[6] = c.puff_level; o[7] = c.auto_on | c.on_wake << 1 | c.on_scene << 2; o[FOG_BLOB_SIZE - 1] = sum_of(o);
+  memset(o, 0, FOG_BLOB_SIZE); o[0] = 'F'; o[1] = 1; o[2] = w & 255; o[3] = w >> 8; o[4] = p & 255; o[5] = p >> 8; o[6] = c.puff_level; o[7] = c.auto_on | c.on_wake << 1 | c.on_scene << 2 | !c.leds << 3; o[FOG_BLOB_SIZE - 1] = sum_of(o);
 }
 bool fog_decode(const uint8_t *in, size_t len, FogConfig &c) {
   c = FogConfig(); if (len != FOG_BLOB_SIZE || in[0] != 'F' || in[1] != 1 || in[FOG_BLOB_SIZE - 1] != sum_of(in)) return false;
-  c.wait_min = (in[2] | in[3] << 8) / 100.0; c.puff_s = (in[4] | in[5] << 8) / 100.0; c.puff_level = in[6]; c.auto_on = in[7] & 1; c.on_wake = in[7] >> 1 & 1; c.on_scene = in[7] >> 2 & 1;
+  c.wait_min = (in[2] | in[3] << 8) / 100.0; c.puff_s = (in[4] | in[5] << 8) / 100.0; c.puff_level = in[6]; c.auto_on = in[7] & 1; c.on_wake = in[7] >> 1 & 1; c.on_scene = in[7] >> 2 & 1; c.leds = !(in[7] >> 3 & 1);
   c = fog_clean(c); return true;
 }
 

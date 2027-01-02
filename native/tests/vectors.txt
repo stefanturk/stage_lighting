@@ -1,4 +1,4 @@
-# golden vectors, made by gen_vectors.py from stage_lighting (git 259ea45)
+# golden vectors, made by gen_vectors.py from stage_lighting (git 0502574)
 # sha1 12_ocean_and_segments.py 8eaf1f9ef29d
 # sha1 16_engine_set_scene.py ed227489f144
 # sha1 17_engine_brightness_crossfade.py f7d4bd9e6f35

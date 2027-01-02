@@ -265,6 +265,9 @@ void rig_write(const Profile &p, uint16_t a, uint8_t r, uint8_t g, uint8_t b, ui
   uint8_t w = 0;
   if (p.white) { w = r < g ? r : g; if (b < w) w = b; dmx[a + p.white - 1] = w; }   // the shared part goes to the white LED, as Stage Lighting does on its swivels
   dmx[a + p.rgb[0] - 1] = r - w; dmx[a + p.rgb[1] - 1] = g - w; dmx[a + p.rgb[2] - 1] = b - w;
+  rig_write2(p, a, r, g, b, dmx);
+}
+void rig_write2(const Profile &p, uint16_t a, uint8_t r, uint8_t g, uint8_t b, uint8_t *dmx) {
   if (p.rgb2[0]) { dmx[a + p.rgb2[0] - 1] = r; dmx[a + p.rgb2[1] - 1] = g; dmx[a + p.rgb2[2] - 1] = b; }
 }
 

@@ -32,7 +32,7 @@ bool config_valid(const Config &c) {
   for (int i = 0; i < Config::NBRI; i++) if (c.bri[i][1] > 100 || c.bri[i][0] + 20 > c.bri[i][1]) return false;
   if (c.warmth > 100 || c.front_white > 1 || c.lasers > 1) return false;
   if (c.beat_light > 1 || c.beat_style > 3 || c.beat_rate > 3) return false;
-  if (c.auto_len > 2 || (c.auto_mask & Config::ROTATION) == 0 || (c.auto_mask & ~(Config::ROTATION | Config::HOLD_ROW)) > 1) return false;
+  if (c.auto_len > 4 || (c.auto_mask & Config::ROTATION) == 0 || (c.auto_mask & ~(Config::ROTATION | Config::HOLD_ROW)) > 1) return false;
   return true;
 }
 

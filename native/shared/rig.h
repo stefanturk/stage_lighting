@@ -78,5 +78,6 @@ bool rig_decode(const uint8_t *in, size_t len, Rig &out);   // false = bad, `out
 
 // Write one light's colour (already gamma-corrected) into a 513-byte DMX buffer.
 void rig_write(const Profile &p, uint16_t addr, uint8_t r, uint8_t g, uint8_t b, uint8_t *dmx);
+void rig_write2(const Profile &p, uint16_t addr, uint8_t r, uint8_t g, uint8_t b, uint8_t *dmx);      // only its second set (the fog machine's right half)
 
 }  // namespace scenes

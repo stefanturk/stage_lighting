@@ -31,7 +31,8 @@ struct AutoScene {
     return COLORS[i];
   }
 
-  static int mult_of(int len) { return len == 1 ? 2 : (len == 2 ? 4 : 1); }
+  enum { SONG = 3, MOOD = 4 };                // Config::auto_len from here on has no timer. Whole song: the next scene comes when Auto Dim lets go. Mood: see mood.h
+  static int mult_of(int len) { return len == 1 ? 2 : (len == 2 ? 4 : len >= SONG ? 0 : 1); }
 
   uint32_t rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
   double rnd01() { return (rnd() >> 8) / 16777216.0; }
@@ -48,10 +49,13 @@ struct AutoScene {
     for (int k = 0; k < 3; k++) rgb[k] = color(ci)[k];
   }
   // Music woke the room out of Off, Dim or Hollywood: any favourite of the Standard row (Layers, Split, Rainbow, Normie, Mirror, Subdivide,
-  // Fireworks), as Stage Lighting does (_exit_pulse_fallback). `mask` = the favourites.
+  // Fireworks), as Stage Lighting does (_exit_pulse_fallback). `mask` = the favourites. `not_this` = the scene before the quiet: a different one, if there is one.
   static const uint32_t STANDARD = 1u << 4 | 1u << 5 | 15u << 11 | 1u << 25;
-  uint8_t wake(uint32_t mask) {
+  static const uint32_t DARK = 1u << 1 | 1u << 16 | 1u << 17 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 26;      // Ocean, Aurora, Sparkle, Jellyfish, Ghosts, Stars, Chase
+  static const uint32_t CRAZY = 1u << 2 | 1u << 3 | 1u << 6 | 1u << 7 | 1u << 15 | 1u << 18 | 1u << 21;      // Checkers, Disco, Heartbeat, Core, Shift, Radar, Ripple
+  uint8_t wake(uint32_t mask, int not_this = 0) {
     uint32_t m = mask & STANDARD; if (!m) m = STANDARD;
+    if (not_this > 0 && (m & ~(1u << (not_this - 1)))) m &= ~(1u << (not_this - 1));
     int n = 0; for (int s = 1; s <= 32; s++) n += m >> (s - 1) & 1;
     int k = (int)(rnd01() * n) % n;
     for (int s = 1; s <= 32; s++) if ((m >> (s - 1) & 1) && k-- == 0) { touch(); return (uint8_t)s; }
@@ -60,13 +64,21 @@ struct AutoScene {
 
   // Call every tick. t = seconds on any steady clock. Returns true when it picked a new scene: *scene is one of the mask's, rgb the new colour.
   bool update(double t, bool on, bool held, double beat_s, int mult, uint32_t mask, uint8_t *scene, uint8_t *rgb) {
-    double window = 64.0 * mult * beat_s;
+    double window = mult ? 64.0 * mult * beat_s : 1e18;
     if (!on) { was_on = false; return false; }
     if (restart) { restart = false; next_t = t + window; }
     if (!was_on) { was_on = true; next_t = t + window; last_mult = mult; nsh = nch = 0; return false; }   // set_auto(): a full window from now, history cleared
     if (mult != last_mult) { last_mult = mult; next_t = t + window; }                                    // set_auto_length(): restart the window
     if (held) { next_t = t + window; return false; }                                                       // stand down; resume with a full interval
     if (t < next_t) return false;
+    *scene = pick(mask);
+    pick_color(rgb);
+    next_t = t + window;
+    return true;
+  }
+  // A scene from the mask, not one of the last three. Mood asks with one row's favourites (the whole row when none is one).
+  static uint32_t row(int band, uint32_t mask) { const uint32_t r = band == 0 ? DARK : band == 2 ? CRAZY : STANDARD; return mask & r ? mask & r : r; }
+  uint8_t pick(uint32_t mask) {
     int pool[32], np = 0;
     for (int s = 2; s <= 32; s++) if (mask & (1u << (s - 1))) pool[np++] = s;
     if (np == 0) for (int s = 2; s <= 8; s++) pool[np++] = s;
@@ -78,10 +90,7 @@ struct AutoScene {
     }
     if (nsh == 3) { sh[0] = sh[1]; sh[1] = sh[2]; nsh = 2; }
     sh[nsh++] = (uint8_t)pick;
-    *scene = (uint8_t)pick;
-    pick_color(rgb);
-    next_t = t + window;
-    return true;
+    return (uint8_t)pick;
   }
 };
 

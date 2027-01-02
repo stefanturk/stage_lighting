@@ -21,7 +21,8 @@ int main(int argc, char **argv) {
     else if (l[0] == 's') { if (sscanf(l, "s %lf %lf %lf %d %d %d %lf %lf %lf %d %d %d %d", &a[0], &a[1], &a[2], &q[0], &q[1], &q[2], &now, &b[0], &b[1], &q[3], &q[4], &q[5], &q[6]) != 13) return 2;
       FogConfig c; c.wait_min = a[0]; c.puff_s = a[1]; c.puff_level = (int)a[2]; c.auto_on = q[0]; c.on_wake = q[1]; c.on_scene = q[2]; m.set(c, now);
       ok(fabs(m.cfg.wait_min - b[0]) < 1e-9 && fabs(m.cfg.puff_s - b[1]) < 1e-9 && m.cfg.puff_level == q[3] && m.cfg.auto_on == q[4] && m.cfg.on_wake == q[5] && m.cfg.on_scene == q[6], l);
-      uint8_t o[FOG_BLOB_SIZE]; fog_encode(m.cfg, o); FogConfig d; ok(fog_decode(o, sizeof o, d) && !memcmp(&d.wait_min, &m.cfg.wait_min, sizeof(double)) && d.puff_s == m.cfg.puff_s && d.puff_level == m.cfg.puff_level && d.auto_on == m.cfg.auto_on && d.on_wake == m.cfg.on_wake && d.on_scene == m.cfg.on_scene, "stored settings\n");
+      uint8_t o[FOG_BLOB_SIZE]; fog_encode(m.cfg, o); FogConfig d; ok(fog_decode(o, sizeof o, d) && !memcmp(&d.wait_min, &m.cfg.wait_min, sizeof(double)) && d.puff_s == m.cfg.puff_s && d.puff_level == m.cfg.puff_level && d.auto_on == m.cfg.auto_on && d.on_wake == m.cfg.on_wake && d.on_scene == m.cfg.on_scene && d.leds, "stored settings\n");
+      d.leds = false; fog_encode(d, o); FogConfig e; ok(fog_decode(o, sizeof o, e) && !e.leds && e.on_scene == d.on_scene && e.auto_on == d.auto_on, "lights off is stored\n");
       o[4] ^= 1; ok(!fog_decode(o, sizeof o, d) && !d.auto_on, "a damaged one falls back to off\n"); }
     else if (l[0] == 'c') { int c[9]; if (sscanf(l, "c %lf %d %d %d %d %d %d %d %d %d %d", &now, &sc, c, c + 1, c + 2, c + 3, c + 4, c + 5, c + 6, c + 7, c + 8) != 11) return 2;
       const Rgb g = m.out.kicked(Rgb{(uint8_t)c[0], (uint8_t)c[1], (uint8_t)c[2]}, Rgb{(uint8_t)c[3], (uint8_t)c[4], (uint8_t)c[5]}, now, sc); ok(g.r == c[6] && g.g == c[7] && g.b == c[8], l); }

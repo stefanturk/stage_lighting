@@ -29,6 +29,7 @@ class BeatTracker {
   double beatSeconds() const { return period_ / ODF_HZ; }
   double phase() const { return period_ > 0 ? since_ / period_ : 0; }   // 0..1 through the current beat
   double levelDb() const { return db_; }                          // roughly dB SPL, unweighted, for the ICS-43434
+  double bassDb() const { return bass_; }                         // the same meter for what is under 150 Hz
   uint8_t level() const;                                          // 0..100 for the meter and Auto Dim
   bool audible() const { return quiet_ == 0; }                   // sound above the quiet line right now (falls within ~0.3 s)
   double sure() const;                                            // 0..1, how far to trust the beat: Beat Light's depth
@@ -48,7 +49,7 @@ class BeatTracker {
   float ring_[WIN] = {0}; int head_ = 0, fill_ = 0;
   float y_[WIN] = {0};                                 // the ring unrolled, mean removed (scratch)
   int yn_ = 0;
-  double sumSq_ = 0; int sumN_ = 0; double db_ = 0;    // level
+  double sumSq_ = 0; int sumN_ = 0; double db_ = 0, bass_ = 0;    // level
   double period_ = 0, since_ = 0, strength_ = 0, pulse_ = 0;
   double want_ = 0; int votes_ = 0, misses_ = 0;
   int sinceEst_ = 0, quiet_ = 0, warm_ = 0;

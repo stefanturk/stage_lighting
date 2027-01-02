@@ -26,6 +26,7 @@ class FogOut {
 struct FogConfig {
   double wait_min = 10, puff_s = 0.5; int puff_level = FogOut::LOWEST;      // auto fog: at most once every this long, how long, how strong
   bool auto_on = false, on_wake = true, on_scene = true;                    // off until somebody turns it on
+  bool leds = true;                                                         // its own lights (Devices' LEDs box); the fog itself does not care
 };
 constexpr int FOG_STEPS = 4;
 extern const int FOG_LEVELS[FOG_STEPS]; extern const char *const FOG_LEVEL_NAMES[FOG_STEPS];

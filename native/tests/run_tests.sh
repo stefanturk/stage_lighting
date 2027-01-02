@@ -3,8 +3,8 @@
 # `./run_tests.sh regen` also re-makes the vector files from the Stage Lighting Python first.
 cd "$(dirname "$0")" || exit 2
 if [ "$1" = regen ]; then
-  python3 gen_vectors.py & a=$!; python3 gen_map_vectors.py & d=$!; python3 gen_fade_vectors.py & b=$!; python3 gen_wash_vectors.py & c=$!; python3 gen_beat_vectors.py & e=$!; python3 gen_look_vectors.py & g=$!; python3 gen_tap_vectors.py & h=$!; python3 gen_real_vectors.py & k=$!; python3 gen_strip_vectors.py & w=$!; python3 gen_head_vectors.py & m=$!; python3 gen_fog_vectors.py & q=$!; python3 gen_scorp_vectors.py & u=$!; python3 gen_govee_vectors.py & v=$!; python3 gen_hollywood_vectors.py & x=$!
-  bad=0; for p in $a $b $c $d $e $g $h $k $m $q $u $v $w $x; do wait $p || bad=1; done
+  python3 gen_vectors.py & a=$!; python3 gen_map_vectors.py & d=$!; python3 gen_fade_vectors.py & b=$!; python3 gen_wash_vectors.py & c=$!; python3 gen_beat_vectors.py & e=$!; python3 gen_look_vectors.py & g=$!; python3 gen_tap_vectors.py & h=$!; python3 gen_real_vectors.py & k=$!; python3 gen_strip_vectors.py & w=$!; python3 gen_head_vectors.py & m=$!; python3 gen_fog_vectors.py & q=$!; python3 gen_scorp_vectors.py & u=$!; python3 gen_govee_vectors.py & v=$!; python3 gen_hollywood_vectors.py & x=$!; python3 gen_mood_vectors.py & y=$!
+  bad=0; for p in $a $b $c $d $e $g $h $k $m $q $u $v $w $x $y; do wait $p || bad=1; done
   [ $bad -eq 0 ] || exit 2
 fi
 T=$(mktemp -d "${TMPDIR:-/tmp}/sharedtests.XXXXXX") || exit 2
@@ -22,6 +22,7 @@ one wash wash_vectors.txt -O1 -ffp-contract=off $S/scenes.cpp &
 one output gamma_vectors.txt -O1 $S/scenes.cpp &
 one config "" -O1 $S/config.cpp &
 one autoscene "" -O1 &
+one mood mood_vectors.txt -O1 $S/mood.cpp &
 one beat self -O2 $S/beat.cpp &
 one autodim "" -O1 $S/autodim.cpp &
 one beatlight beat_vectors.txt -O1 -ffp-contract=off $S/beatlight.cpp &
@@ -52,7 +53,7 @@ single() {
 { single > "$T/single.log" 2>&1; echo $? > "$T/single.rc"; } &
 wait
 rc=0
-for n in scenes scenes:map fade wash output config autoscene beat autodim beatlight look tap touch more more:strips heads fog scorp govee rig hollywood single; do
+for n in scenes scenes:map fade wash output config autoscene mood beat autodim beatlight look tap touch more more:strips heads fog scorp govee rig hollywood single; do
   cat "$T/$n.log"
   r=$(cat "$T/$n.rc" 2>/dev/null || echo 99)
   [ "$r" = 0 ] || { echo "FAILED: $n (exit $r)"; rc=1; }

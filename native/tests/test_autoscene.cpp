@@ -1,5 +1,6 @@
 // Tests for Auto Scene: timing, standing down, no quick repeats, mask, length changes. Build + run: ./run_tests.sh
 #include "autoscene.h"
+#include "config.h"
 #include <stdio.h>
 #include <string.h>
 using namespace scenes;
@@ -76,6 +77,16 @@ int main() {
   { // woken by music: a favourite of the Standard row only, the whole row when none is a favourite
     AutoScene a; uint32_t got = 0, all = 0; for (int i = 0; i < 3000; i++) { got |= 1u << (a.wake(1u << 4 | 1u << 25 | 1u << 1) - 1); all |= 1u << (a.wake(1u << 1) - 1); }
     CHECK(got == (1u << 4 | 1u << 25), "favourites of the row"); CHECK(all == AutoScene::STANDARD, "no favourite there: all seven");
+    got = 0; for (int i = 0; i < 1000; i++) got |= 1u << (a.wake(1u << 4 | 1u << 25, 5) - 1); CHECK(got == 1u << 25, "not the scene from before the quiet"); CHECK(a.wake(1u << 4, 5) == 5, "the only favourite there is: that one again");
+  }
+  { // whole song and Mood: no timer at all; back to 16 bars: a full window from then
+    AutoScene a; int n = 0; a.update(0, true, false, beat, AutoScene::mult_of(AutoScene::SONG), 0xFE, &sc, rgb); for (double t = 0; t < 40000; t += 1) n += a.update(t, true, false, beat, AutoScene::mult_of(AutoScene::MOOD), 0xFE, &sc, rgb);
+    CHECK(n == 0, "no timer"); CHECK(!a.update(40001, true, false, beat, 1, 0xFE, &sc, rgb) && !a.update(40001 + 63 * beat, true, false, beat, 1, 0xFE, &sc, rgb) && a.update(40001 + 64.1 * beat, true, false, beat, 1, 0xFE, &sc, rgb), "a full window after that");
+  }
+  { // the three rows: seven scenes each, none in two, and together everything that may come up by itself
+    auto bits = [](uint32_t m) { int n = 0; for (; m; m >>= 1) n += m & 1; return n; }; const uint32_t d = AutoScene::DARK, s = AutoScene::STANDARD, c = AutoScene::CRAZY;
+    CHECK(bits(d) == 7 && bits(s) == 7 && bits(c) == 7 && !(d & s) && !(d & c) && !(s & c), "rows"); CHECK((d | s | c) == scenes::Config::ROTATION, "all of the rotation");
+    CHECK(AutoScene::row(0, 0xFE) == (1u << 1) && AutoScene::row(0, 1u << 2) == d, "one row's favourites, or the whole row");
   }
   printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

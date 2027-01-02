@@ -52,6 +52,7 @@ void BeatTracker::bin(float lo, float hi) {
   double ms = sumN_ ? sumSq_ / sumN_ : 0; sumSq_ = 0; sumN_ = 0;
   double now = SPL_AT_FS + 10 * log10(ms * 2 + 1e-12);           // *2: a full-scale sine is 0 dBFS
   db_ += (now > db_ ? 0.3 : 0.05) * (now - db_);                 // quick up, slower down, like a meter
+  const double low = SPL_AT_FS + 20 * log10(lo + 1e-6); bass_ += (low > bass_ ? 0.3 : 0.05) * (low - bass_);
   quiet_ = db_ < QUIET_DB ? quiet_ + 1 : 0;
   if (quiet_ >= QUIET_BINS) { quiet_ = QUIET_BINS; locked_ = tapped_ = false; period_ = 0; fill_ = 0; votes_ = 0; want_ = 0; misses_ = 0; warm_ = 0; return; }
 
